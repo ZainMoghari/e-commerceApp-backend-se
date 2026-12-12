@@ -1,0 +1,13 @@
+node_modules/
+dist/
+.vercel/
+.env
+.env.*
+!.env.example
+*.pem
+*.crt
+*.cer
+*.key
+*.pfx
+*.p12
+

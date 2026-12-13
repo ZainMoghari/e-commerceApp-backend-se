@@ -35,8 +35,11 @@ async function main() {
   }
 }
 
-main().catch(() => {
-  console.error('Schema inspection failed. Check the database configuration.');
+
+main().catch((error) => {
+  console.error('Schema inspection failed:');
+  console.error(error);
   process.exitCode = 1;
 }).finally(closeDatabase);
+
 

@@ -20,6 +20,7 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@sfpy/node-core": "^0.3.7",
     "@vercel/functions": "^3.12.2",
     "bcryptjs": "^3.0.3",
     "cors": "^2.8.6",
@@ -35,5 +36,8 @@
     "@types/pg": "^8.23.1",
     "tsx": "^4.23.15",
     "typescript": "5.9.3"
+  },
+  "allowScripts": {
+    "esbuild@0.28.2": true
   }
 }

@@ -1,0 +1,206 @@
+import { createHmac, timingSafeEqual } from 'node:crypto';
+import express, { Router } from 'express';
+import { database } from '../config/db';
+
+export const safepayWebhookRoutes = Router();
+
+interface SafepayEvent {
+  token?: string;
+  merchant_api_key?: string;
+  type?: string;
+  data?: {
+    tracker?: string;
+    state?: string;
+    amount?: number;
+    currency?: string;
+    metadata?: {
+      order_id?: string;
+    };
+  };
+}
+
+safepayWebhookRoutes.post(
+  '/',
+  express.raw({ type: 'application/json', limit: '32kb' }),
+  async (req, res) => {
+    const webhookSecret = process.env.SAFEPAY_WEBHOOK_SECRET;
+    const apiKey = process.env.SAFEPAY_API_KEY;
+    const signature = req.get('X-SFPY-SIGNATURE');
+    const rawBody = req.body;
+
+    if (!webhookSecret || !apiKey) {
+      return res.status(500).json({
+        message: 'Safepay webhook is not configured.',
+      });
+    }
+
+    if (!Buffer.isBuffer(rawBody) || !signature) {
+      return res.status(400).json({
+        message: 'Invalid webhook request.',
+      });
+    }
+
+    // 1. Verify Safepay HMAC-SHA512 signature.
+    const expectedSignature = createHmac('sha512', webhookSecret)
+      .update(rawBody)
+      .digest('hex');
+
+    if (!/^[a-fA-F0-9]{128}$/.test(signature)) {
+      return res.status(401).json({
+        message: 'Invalid webhook signature.',
+      });
+    }
+
+    const expected = Buffer.from(expectedSignature, 'hex');
+    const received = Buffer.from(signature, 'hex');
+
+    if (
+      expected.length !== received.length ||
+      !timingSafeEqual(expected, received)
+    ) {
+      return res.status(401).json({
+        message: 'Invalid webhook signature.',
+      });
+    }
+
+    // 2. Parse the event only after signature verification.
+    let event: SafepayEvent;
+
+    try {
+      event = JSON.parse(rawBody.toString('utf8')) as SafepayEvent;
+    } catch {
+      return res.status(400).json({
+        message: 'Invalid webhook JSON.',
+      });
+    }
+
+    if (
+      !event.token ||
+      !event.type ||
+      event.merchant_api_key !== apiKey
+    ) {
+      return res.status(400).json({
+        message: 'Invalid Safepay event.',
+      });
+    }
+
+    // We only process captured card payments here.
+    if (event.type !== 'payment.succeeded') {
+      return res.status(200).json({
+        received: true,
+        processed: false,
+      });
+    }
+
+    const payment = event.data;
+    const orderId = payment?.metadata?.order_id;
+    const tracker = payment?.tracker;
+    const amount = payment?.amount;
+    const currency = payment?.currency;
+
+    if (
+      !orderId ||
+      !tracker ||
+      payment?.state !== 'TRACKER_ENDED' ||
+      !Number.isSafeInteger(amount) ||
+      (amount ?? 0) <= 0 ||
+      currency !== 'PKR'
+    ) {
+      return res.status(400).json({
+        message: 'Invalid payment data.',
+      });
+    }
+
+    const client = await database().connect();
+
+    try {
+      await client.query('BEGIN');
+
+      // 3. Store the event once. Duplicate deliveries are ignored.
+      const inserted = await client.query(
+        `INSERT INTO safepay_webhook_events
+          (event_token, event_type)
+         VALUES ($1, $2)
+         ON CONFLICT (event_token) DO NOTHING
+         RETURNING event_token`,
+        [event.token, event.type],
+      );
+
+      if (inserted.rowCount === 0) {
+        await client.query('COMMIT');
+
+        return res.status(200).json({
+          received: true,
+          duplicate: true,
+        });
+      }
+
+      // 4. Find the exact order and verify its payment details.
+      const orderResult = await client.query(
+        `SELECT id, total, currency, payment_reference, payment_status
+         FROM orders
+         WHERE id = $1
+         FOR UPDATE`,
+        [orderId],
+      );
+
+      if (orderResult.rowCount !== 1) {
+        await client.query('ROLLBACK');
+
+        return res.status(400).json({
+          message: 'Order not found.',
+        });
+      }
+
+      const order = orderResult.rows[0];
+      const expectedAmount = Math.round(Number(order.total) * 100);
+
+      if (
+        String(order.payment_reference) !== tracker ||
+        String(order.currency).toUpperCase() !== currency ||
+        !Number.isSafeInteger(expectedAmount) ||
+        expectedAmount !== amount
+      ) {
+        await client.query('ROLLBACK');
+
+        return res.status(400).json({
+          message: 'Payment does not match the order.',
+        });
+      }
+
+      // 5. Mark the order as paid.
+      const updated = await client.query(
+  `UPDATE orders
+   SET payment_status = 'Paid'
+   WHERE id = $1
+     AND payment_method = 'Credit Card'
+   RETURNING id`,
+  [orderId],
+);
+
+if (updated.rowCount !== 1) {
+  await client.query('ROLLBACK');
+
+  return res.status(400).json({
+    message: 'Order payment method is invalid.',
+  });
+}
+
+await client.query('COMMIT');
+
+      return res.status(200).json({
+        received: true,
+        paid: true,
+      });
+    } catch (error) {
+      await client.query('ROLLBACK');
+      console.error('Safepay webhook processing failed:', error);
+
+      return res.status(500).json({
+        message: 'Webhook processing failed.',
+      });
+    } finally {
+      client.release();
+    }
+  },
+);

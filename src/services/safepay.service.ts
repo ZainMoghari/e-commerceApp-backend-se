@@ -27,8 +27,6 @@ const safepay = new Safepay(secretKey, {
 interface CheckoutInput {
   orderId: string;
   amountInPaisa: number;
-  successUrl: string;
-  cancelUrl: string;
 }
 
 export async function createSafepayCheckout(input: CheckoutInput) {
@@ -71,8 +69,6 @@ export async function createSafepayCheckout(input: CheckoutInput) {
     tracker: trackerToken,
     source: 'mobile',
     order_id: input.orderId,
-    redirect_url: input.successUrl,
-    cancel_url: input.cancelUrl,
   });
 
   return {
@@ -80,6 +76,7 @@ export async function createSafepayCheckout(input: CheckoutInput) {
     checkoutUrl,
   };
 }
+
 export async function fetchSafepayPayment(trackerToken: string) {
   if (!trackerToken.trim()) {
     throw new Error('Invalid Safepay tracker token.');

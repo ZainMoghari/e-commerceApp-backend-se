@@ -440,35 +440,23 @@ orderRoutes.post('/', async (req, res) => {
     return;
   }
 
-  // These URLs must be configured before enabling card checkout.
-  const successUrl = process.env.SAFEPAY_SUCCESS_URL;
-  const cancelUrl = process.env.SAFEPAY_CANCEL_URL;
-
-  if (!successUrl || !cancelUrl) {
-    throw new ApiError(
-      503,
-      'Online payment is not configured yet.',
-      'PAYMENT_NOT_CONFIGURED',
-    );
-  }
-
   // Create the order and reserve stock in the database first.
   const order = await checkout(userId, selectedPaymentMethod);
 
   const amountInPaisa = Number(cents(order.total));
 
-  // Step 1: Create the Safepay payment session.
+  // Create the Safepay payment session.
   let payment: Awaited<ReturnType<typeof createSafepayCheckout>>;
 
   try {
     payment = await createSafepayCheckout({
       orderId: String(order.id),
       amountInPaisa,
-      successUrl,
-      cancelUrl,
     });
-  } catch {
-    // No payment session was created, so release the reserved stock.
+  } catch (error) {
+    console.error('Safepay checkout creation failed:', error);
+
+    // No payment session was created, so release reserved stock.
     await failOnlineOrder(order.id);
 
     throw new ApiError(
@@ -478,7 +466,7 @@ orderRoutes.post('/', async (req, res) => {
     );
   }
 
-  // Step 2: Save the tracker reference before returning the checkout URL.
+  // Save the tracker reference before returning the checkout URL.
   try {
     const { rowCount } = await database().query(
       `UPDATE orders
@@ -492,15 +480,13 @@ orderRoutes.post('/', async (req, res) => {
     if (rowCount !== 1) {
       throw new Error('Could not save Safepay payment reference.');
     }
-  } catch {
-    // The Safepay session already exists.
-    // Do not release stock or cancel this order automatically.
-    // The tracker must be reconciled manually using the server logs.
+  } catch (error) {
     console.error(
       'Safepay session created but tracker reference could not be saved.',
       {
         orderId: order.id,
         trackerToken: payment.trackerToken,
+        error,
       },
     );
 

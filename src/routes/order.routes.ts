@@ -305,18 +305,18 @@ async function changeStatus(
       }
 
       await client.query(
-        `UPDATE orders
-         SET status = $2,
-             payment_status = CASE
-               WHEN payment_method = 'Credit Card'
-                 AND payment_status = 'Pending'
-                 AND $2 = 'Cancelled'
-               THEN 'Failed'
-               ELSE payment_status
-             END
-         WHERE id = $1`,
-        [orderId, status],
-      );
+  `UPDATE orders
+   SET status = $2::text,
+       payment_status = CASE
+         WHEN payment_method = 'Credit Card'
+           AND payment_status = 'Pending'
+           AND $2::text = 'Cancelled'
+         THEN 'Failed'
+         ELSE payment_status
+       END
+   WHERE id = $1`,
+  [orderId, status],
+);
     }
 
     const [order] = await readOrders(client, userId, orderId);

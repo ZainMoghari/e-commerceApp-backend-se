@@ -40,20 +40,32 @@ async function readOrders(
   client: Pool | PoolClient,
   userId: number | null,
   orderId?: number,
+  includeUnpaidCard = false,
 ) {
   const { rows } = await client.query<OrderRow>(
     `SELECT o.id, u.email, o.total, o.status,
        o.payment_method, o.payment_status, o.currency,
-       COALESCE(json_agg(json_build_object('name', i.name, 'quantity', i.quantity) ORDER BY i.id)
-         FILTER (WHERE i.id IS NOT NULL), '[]'::json) AS items
+       COALESCE(
+         json_agg(
+           json_build_object('name', i.name, 'quantity', i.quantity)
+           ORDER BY i.id
+         ) FILTER (WHERE i.id IS NOT NULL),
+         '[]'::json
+       ) AS items
      FROM orders o
      JOIN users u ON u.id = o.user_id
      LEFT JOIN order_items i ON i.order_id = o.id
      WHERE ($1::int IS NULL OR o.user_id = $1)
        AND ($2::int IS NULL OR o.id = $2)
+       AND (
+         $1::int IS NULL
+         OR $3::boolean = TRUE
+         OR o.payment_method <> 'Credit Card'
+         OR o.payment_status = 'Paid'
+       )
      GROUP BY o.id, u.email
      ORDER BY o.created_at DESC NULLS LAST, o.id DESC`,
-    [userId, orderId ?? null],
+    [userId, orderId ?? null, includeUnpaidCard],
   );
 
   return rows.map((order) => ({
@@ -159,7 +171,14 @@ async function checkout(
       );
     }
 
-    const [order] = await readOrders(client, userId, orderId);
+    // Include the unpaid card order internally so checkout can continue.
+    const [order] = await readOrders(
+      client,
+      userId,
+      orderId,
+      true,
+    );
+
     return order;
   });
 }
@@ -305,21 +324,29 @@ async function changeStatus(
       }
 
       await client.query(
-  `UPDATE orders
-   SET status = $2::text,
-       payment_status = CASE
-         WHEN payment_method = 'Credit Card'
-           AND payment_status = 'Pending'
-           AND $2::text = 'Cancelled'
-         THEN 'Failed'
-         ELSE payment_status
-       END
-   WHERE id = $1`,
-  [orderId, status],
-);
+        `UPDATE orders
+         SET status = $2::text,
+             payment_status = CASE
+               WHEN payment_method = 'Credit Card'
+                 AND payment_status = 'Pending'
+                 AND $2::text = 'Cancelled'
+               THEN 'Failed'
+               ELSE payment_status
+             END
+         WHERE id = $1`,
+        [orderId, status],
+      );
     }
 
-    const [order] = await readOrders(client, userId, orderId);
+    // Keep the response available for the cancellation operation,
+    // even if this card order is hidden from the customer's order list.
+    const [order] = await readOrders(
+      client,
+      userId,
+      orderId,
+      true,
+    );
+
     return order;
   });
 }

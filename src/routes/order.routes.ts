@@ -61,7 +61,13 @@ async function readOrders(
     canCancel:
       userId !== null &&
       order.status === 'Pending' &&
-      order.payment_method === 'Cash on Delivery',
+      (
+        order.payment_method === 'Cash on Delivery' ||
+        (
+          order.payment_method === 'Credit Card' &&
+          order.payment_status === 'Pending'
+        )
+      ),
   }));
 }
 
@@ -70,7 +76,6 @@ async function checkout(
   selectedPaymentMethod: PaymentMethod,
 ) {
   return withLockedCart(userId, async (client, customer) => {
-    // Always take product locks in ID order.
     const { rows: items } = await client.query<{
       price: string;
       stock: number;
@@ -145,10 +150,14 @@ async function checkout(
       [userId],
     );
 
-    await client.query(
-      'DELETE FROM cart_items WHERE user_id = $1',
-      [userId],
-    );
+    // Clear the cart immediately only for Cash on Delivery.
+    // Online payments keep the cart until Safepay confirms payment.
+    if (selectedPaymentMethod === 'Cash on Delivery') {
+      await client.query(
+        'DELETE FROM cart_items WHERE user_id = $1',
+        [userId],
+      );
+    }
 
     const [order] = await readOrders(client, userId, orderId);
     return order;
@@ -260,7 +269,7 @@ async function changeStatus(
       const allowed =
         userId === null
           ? adminTransitions[current.status]?.includes(status)
-          : current.status === 'Pending';
+          : current.status === 'Pending' && status === 'Cancelled';
 
       if (!allowed) {
         throw new ApiError(
@@ -270,10 +279,19 @@ async function changeStatus(
         );
       }
 
-      // Do not process or cancel an online order before payment confirmation.
+      const customerCancellingUnpaidCard =
+        userId !== null &&
+        status === 'Cancelled' &&
+        current.status === 'Pending' &&
+        current.payment_method === 'Credit Card' &&
+        current.payment_status === 'Pending';
+
+      // Unpaid card orders cannot be processed.
+      // Customers may cancel their own pending card orders.
       if (
         current.payment_method === 'Credit Card' &&
-        current.payment_status !== 'Paid'
+        current.payment_status !== 'Paid' &&
+        !customerCancellingUnpaidCard
       ) {
         throw new ApiError(
           409,
@@ -287,7 +305,16 @@ async function changeStatus(
       }
 
       await client.query(
-        'UPDATE orders SET status = $2 WHERE id = $1',
+        `UPDATE orders
+         SET status = $2,
+             payment_status = CASE
+               WHEN payment_method = 'Credit Card'
+                 AND payment_status = 'Pending'
+                 AND $2 = 'Cancelled'
+               THEN 'Failed'
+               ELSE payment_status
+             END
+         WHERE id = $1`,
         [orderId, status],
       );
     }
@@ -330,7 +357,6 @@ orderRoutes.get('/:id/payment-status', async (req, res) => {
     throw new ApiError(404, 'Order not found.', 'ORDER_NOT_FOUND');
   }
 
-  // Cash on Delivery does not use Safepay.
   if (order.payment_method === 'Cash on Delivery') {
     res.json({
       orderId: order.id,
@@ -363,7 +389,6 @@ orderRoutes.get('/:id/payment-status', async (req, res) => {
     );
   }
 
-  // Safepay's response may expose the tracker directly or under tracker.
   const tracker = payment?.tracker ?? payment;
 
   if (
@@ -378,7 +403,6 @@ orderRoutes.get('/:id/payment-status', async (req, res) => {
     );
   }
 
-  // Verify the order reference stored in Safepay metadata.
   const providerOrderId = tracker.metadata?.order_id?.value;
 
   if (
@@ -392,7 +416,6 @@ orderRoutes.get('/:id/payment-status', async (req, res) => {
     );
   }
 
-  // Verify currency and amount against our database.
   const providerAmount = tracker.purchase_totals?.base_amount;
 
   if (
@@ -407,10 +430,31 @@ orderRoutes.get('/:id/payment-status', async (req, res) => {
     );
   }
 
+  let paymentStatus = order.payment_status;
+
+  if (
+    tracker.state === 'TRACKER_CANCELLED' ||
+    tracker.state === 'TRACKER_EXPIRED'
+  ) {
+    await failOnlineOrder(order.id);
+
+    const { rows: [updatedOrder] } = await database().query<{
+      payment_status: string;
+    }>(
+      `SELECT payment_status
+       FROM orders
+       WHERE id = $1 AND user_id = $2`,
+      [order.id, userId],
+    );
+
+    paymentStatus =
+      updatedOrder?.payment_status ?? order.payment_status;
+  }
+
   res.json({
     orderId: order.id,
     paymentMethod: order.payment_method,
-    paymentStatus: order.payment_status,
+    paymentStatus,
     providerState: tracker.state,
     providerPaymentCompleted: tracker.state === 'TRACKER_ENDED',
   });
@@ -433,19 +477,15 @@ orderRoutes.post('/', async (req, res) => {
 
   const userId = res.locals.session.user.id;
 
-  // Keep Cash on Delivery behavior unchanged.
   if (selectedPaymentMethod === 'Cash on Delivery') {
     const order = await checkout(userId, selectedPaymentMethod);
     res.status(201).json(order);
     return;
   }
 
-  // Create the order and reserve stock in the database first.
   const order = await checkout(userId, selectedPaymentMethod);
-
   const amountInPaisa = Number(cents(order.total));
 
-  // Create the Safepay payment session.
   let payment: Awaited<ReturnType<typeof createSafepayCheckout>>;
 
   try {
@@ -455,8 +495,6 @@ orderRoutes.post('/', async (req, res) => {
     });
   } catch (error) {
     console.error('Safepay checkout creation failed:', error);
-
-    // No payment session was created, so release reserved stock.
     await failOnlineOrder(order.id);
 
     throw new ApiError(
@@ -466,7 +504,6 @@ orderRoutes.post('/', async (req, res) => {
     );
   }
 
-  // Save the tracker reference before returning the checkout URL.
   try {
     const { rowCount } = await database().query(
       `UPDATE orders

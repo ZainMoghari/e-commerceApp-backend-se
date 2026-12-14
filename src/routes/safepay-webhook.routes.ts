@@ -1,3 +1,4 @@
+
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import express, { Router } from 'express';
 import { database } from '../config/db';
@@ -17,6 +18,17 @@ interface SafepayEvent {
       order_id?: string;
     };
   };
+}
+
+interface WebhookOrder {
+  id: number;
+  user_id: number;
+  total: string;
+  currency: string;
+  payment_reference: string | null;
+  payment_status: string;
+  payment_method: string;
+  status: string;
 }
 
 safepayWebhookRoutes.post(
@@ -63,7 +75,7 @@ safepayWebhookRoutes.post(
       });
     }
 
-    // 2. Parse the event only after signature verification.
+    // 2. Parse event after verifying the signature.
     let event: SafepayEvent;
 
     try {
@@ -84,7 +96,7 @@ safepayWebhookRoutes.post(
       });
     }
 
-    // We only process captured card payments here.
+    // Ignore events that do not represent successful payments.
     if (event.type !== 'payment.succeeded') {
       return res.status(200).json({
         received: true,
@@ -100,6 +112,7 @@ safepayWebhookRoutes.post(
 
     if (
       !orderId ||
+      !/^\d+$/.test(orderId) ||
       !tracker ||
       payment?.state !== 'TRACKER_ENDED' ||
       !Number.isSafeInteger(amount) ||
@@ -116,7 +129,7 @@ safepayWebhookRoutes.post(
     try {
       await client.query('BEGIN');
 
-      // 3. Store the event once. Duplicate deliveries are ignored.
+      // 3. Store each webhook event only once.
       const inserted = await client.query(
         `INSERT INTO safepay_webhook_events
           (event_token, event_type)
@@ -135,9 +148,17 @@ safepayWebhookRoutes.post(
         });
       }
 
-      // 4. Find the exact order and verify its payment details.
-      const orderResult = await client.query(
-        `SELECT id, total, currency, payment_reference, payment_status
+      // 4. Lock the order before changing its payment status.
+      const orderResult = await client.query<WebhookOrder>(
+        `SELECT
+           id,
+           user_id,
+           total,
+           currency,
+           payment_reference,
+           payment_status,
+           payment_method,
+           status
          FROM orders
          WHERE id = $1
          FOR UPDATE`,
@@ -155,11 +176,13 @@ safepayWebhookRoutes.post(
       const order = orderResult.rows[0];
       const expectedAmount = Math.round(Number(order.total) * 100);
 
+      // 5. Verify tracker, amount, currency and payment method.
       if (
-        String(order.payment_reference) !== tracker ||
+        order.payment_reference !== tracker ||
         String(order.currency).toUpperCase() !== currency ||
         !Number.isSafeInteger(expectedAmount) ||
-        expectedAmount !== amount
+        expectedAmount !== amount ||
+        order.payment_method !== 'Credit Card'
       ) {
         await client.query('ROLLBACK');
 
@@ -168,25 +191,85 @@ safepayWebhookRoutes.post(
         });
       }
 
-      // 5. Mark the order as paid.
-      const updated = await client.query(
-  `UPDATE orders
-   SET payment_status = 'Paid'
-   WHERE id = $1
-     AND payment_method = 'Credit Card'
-   RETURNING id`,
-  [orderId],
-);
+      // 6. Never mark a cancelled order as paid.
+      // A successful payment received after cancellation requires
+      // manual reconciliation/refund.
+      if (
+        order.status === 'Cancelled' ||
+        order.payment_status === 'Failed'
+      ) {
+        await client.query('COMMIT');
 
-if (updated.rowCount !== 1) {
-  await client.query('ROLLBACK');
+        console.error(
+          'IMPORTANT: Safepay payment succeeded for a cancelled order.',
+          {
+            orderId: order.id,
+            paymentReference: order.payment_reference,
+            eventToken: event.token,
+            amount,
+            currency,
+          },
+        );
 
-  return res.status(400).json({
-    message: 'Order payment method is invalid.',
-  });
-}
+        return res.status(200).json({
+          received: true,
+          paid: false,
+          cancelledOrder: true,
+          refundRequired: true,
+          message: 'Payment requires manual refund reconciliation.',
+        });
+      }
 
-await client.query('COMMIT');
+      // Do not change orders that are no longer awaiting payment.
+      if (
+        order.status !== 'Pending' ||
+        (
+          order.payment_status !== 'Pending' &&
+          order.payment_status !== 'Paid'
+        )
+      ) {
+        await client.query('ROLLBACK');
+
+        return res.status(409).json({
+          message: 'This order is not awaiting payment.',
+        });
+      }
+
+      // 7. Mark the order as paid.
+      await client.query(
+        `UPDATE orders
+         SET payment_status = 'Paid'
+         WHERE id = $1
+           AND payment_method = 'Credit Card'
+           AND payment_status = 'Pending'
+           AND status = 'Pending'`,
+        [order.id],
+      );
+
+      // 8. Remove only quantities included in this paid order.
+      // Preserve any extra quantities added after checkout.
+      await client.query(
+        `DELETE FROM cart_items c
+         USING order_items oi
+         WHERE oi.order_id = $1
+           AND c.user_id = $2
+           AND c.product_id = oi.product_id
+           AND c.quantity <= oi.quantity`,
+        [order.id, order.user_id],
+      );
+
+      await client.query(
+        `UPDATE cart_items c
+         SET quantity = c.quantity - oi.quantity
+         FROM order_items oi
+         WHERE oi.order_id = $1
+           AND c.user_id = $2
+           AND c.product_id = oi.product_id
+           AND c.quantity > oi.quantity`,
+        [order.id, order.user_id],
+      );
+
+      await client.query('COMMIT');
 
       return res.status(200).json({
         received: true,
@@ -194,7 +277,11 @@ await client.query('COMMIT');
       });
     } catch (error) {
       await client.query('ROLLBACK');
-      console.error('Safepay webhook processing failed:', error);
+
+      console.error(
+        'Safepay webhook processing failed:',
+        error,
+      );
 
       return res.status(500).json({
         message: 'Webhook processing failed.',

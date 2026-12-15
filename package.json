@@ -20,6 +20,7 @@
   "license": "ISC",
   "type": "commonjs",
   "dependencies": {
+    "@google/genai": "^3.9.0",
     "@sfpy/node-core": "^0.3.7",
     "@vercel/functions": "^3.12.2",
     "bcryptjs": "^3.0.3",

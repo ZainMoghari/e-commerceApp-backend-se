@@ -75,7 +75,7 @@ safepayWebhookRoutes.post(
       });
     }
 
-    // 2. Parse event after verifying the signature.
+    // 2. Parse event only after verifying its signature.
     let event: SafepayEvent;
 
     try {
@@ -220,13 +220,23 @@ safepayWebhookRoutes.post(
         });
       }
 
+      // 7. If this order was already paid, do not process its cart again.
+      // This prevents a new webhook event for the same payment from
+      // subtracting quantities that the customer added later.
+      if (order.payment_status === 'Paid') {
+        await client.query('COMMIT');
+
+        return res.status(200).json({
+          received: true,
+          paid: true,
+          alreadyPaid: true,
+        });
+      }
+
       // Do not change orders that are no longer awaiting payment.
       if (
         order.status !== 'Pending' ||
-        (
-          order.payment_status !== 'Pending' &&
-          order.payment_status !== 'Paid'
-        )
+        order.payment_status !== 'Pending'
       ) {
         await client.query('ROLLBACK');
 
@@ -235,8 +245,8 @@ safepayWebhookRoutes.post(
         });
       }
 
-      // 7. Mark the order as paid.
-      await client.query(
+      // 8. Mark the order as paid.
+      const updated = await client.query(
         `UPDATE orders
          SET payment_status = 'Paid'
          WHERE id = $1
@@ -246,14 +256,23 @@ safepayWebhookRoutes.post(
         [order.id],
       );
 
-      // 8. Remove only quantities included in this paid order.
-      // Preserve any extra quantities added after checkout.
+      if (updated.rowCount !== 1) {
+        await client.query('ROLLBACK');
+
+        return res.status(409).json({
+          message: 'Could not confirm the order payment.',
+        });
+      }
+
+      // 9. Remove only quantities belonging to the exact variants
+      // included in this paid order.
+      // Preserve quantities added after checkout.
       await client.query(
         `DELETE FROM cart_items c
          USING order_items oi
          WHERE oi.order_id = $1
            AND c.user_id = $2
-           AND c.product_id = oi.product_id
+           AND c.variant_id = oi.variant_id
            AND c.quantity <= oi.quantity`,
         [order.id, order.user_id],
       );
@@ -264,7 +283,7 @@ safepayWebhookRoutes.post(
          FROM order_items oi
          WHERE oi.order_id = $1
            AND c.user_id = $2
-           AND c.product_id = oi.product_id
+           AND c.variant_id = oi.variant_id
            AND c.quantity > oi.quantity`,
         [order.id, order.user_id],
       );

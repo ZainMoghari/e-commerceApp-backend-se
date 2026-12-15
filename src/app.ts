@@ -65,21 +65,23 @@ app.get('/', (_req, res) => {
   res.json({ message: 'Hyper Shop API' });
 });
 
-app.get('/api/test', (_req, res) => {
-  res.json({ status: 'ok' });
-});
+if (process.env.NODE_ENV !== 'production') {
+  app.get('/api/test', (_req, res) => {
+    res.json({ status: 'ok' });
+  });
 
-app.get('/api/db-test', async (_req, res) => {
-  try {
-    await database().query('SELECT 1');
-    res.json({ status: 'connected' });
-  } catch {
-    res.status(503).json({
-      message: 'Database unavailable.',
-      code: 'DATABASE_UNAVAILABLE',
-    });
-  }
-});
+  app.get('/api/db-test', async (_req, res) => {
+    try {
+      await database().query('SELECT 1');
+      res.json({ status: 'connected' });
+    } catch {
+      res.status(503).json({
+        message: 'Database unavailable.',
+        code: 'DATABASE_UNAVAILABLE',
+      });
+    }
+  });
+}
 
 app.use('/api/auth', authRoutes);
 app.use('/api', productRoutes);

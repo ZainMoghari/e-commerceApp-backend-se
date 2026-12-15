@@ -26,8 +26,10 @@ test('HTTP health, CORS, JSON errors and authentication without a database', asy
   assert.equal((await request('POST', '/api/auth/register', { body: [] })).status, 400);
   assert.equal((await request('POST', '/api/auth/register', { body: {} })).status, 422);
   assert.equal((await request('POST', '/api/auth/register', {
-    body: { name: 'x'.repeat(33_000) },
-  })).status, 413);
+  raw: JSON.stringify({
+    name: 'x'.repeat(8 * 1024 * 1024 + 100),
+  }),
+})).status, 413);
   const preflight = await request('OPTIONS', '/api/me/address', { headers: {
     Origin: 'https://flutter.example',
     'Access-Control-Request-Method': 'PUT',

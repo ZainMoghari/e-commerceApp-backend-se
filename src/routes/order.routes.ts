@@ -1,6 +1,7 @@
 
 import { Router } from 'express';
 import type { Pool, PoolClient } from 'pg';
+
 import { database, transaction } from '../config/db';
 import { authenticate, authorize } from '../middleware/auth.middleware';
 import { ApiError, errorCode } from '../middleware/error.middleware';
@@ -36,6 +37,22 @@ interface OrderRow {
   currency: string;
 }
 
+interface SnapshotAttribute {
+  name: string;
+  value: string;
+}
+
+interface CheckoutItem {
+  product_id: number;
+  variant_id: number;
+  title: string;
+  price: string;
+  stock: number;
+  quantity: number;
+  variant_snapshot: SnapshotAttribute[];
+  selected_attributes: Record<string, string>;
+}
+
 async function readOrders(
   client: Pool | PoolClient,
   userId: number | null,
@@ -43,11 +60,20 @@ async function readOrders(
   includeUnpaidCard = false,
 ) {
   const { rows } = await client.query<OrderRow>(
-    `SELECT o.id, u.email, o.total, o.status,
-       o.payment_method, o.payment_status, o.currency,
+    `SELECT
+       o.id,
+       u.email,
+       o.total,
+       o.status,
+       o.payment_method,
+       o.payment_status,
+       o.currency,
        COALESCE(
          json_agg(
-           json_build_object('name', i.name, 'quantity', i.quantity)
+           json_build_object(
+             'name', i.name,
+             'quantity', i.quantity
+           )
            ORDER BY i.id
          ) FILTER (WHERE i.id IS NOT NULL),
          '[]'::json
@@ -83,22 +109,64 @@ async function readOrders(
   }));
 }
 
+function buildVariantSnapshot(
+  stockAttributes: SnapshotAttribute[] | null,
+  selectedAttributes: Record<string, string> | null,
+): SnapshotAttribute[] {
+  const snapshot: SnapshotAttribute[] = [
+    ...(stockAttributes ?? []),
+  ];
+
+  for (const [name, value] of Object.entries(selectedAttributes ?? {})) {
+    snapshot.push({
+      name,
+      value,
+    });
+  }
+
+  return snapshot;
+}
+
 async function checkout(
   userId: number,
   selectedPaymentMethod: PaymentMethod,
 ) {
   return withLockedCart(userId, async (client, customer) => {
-    const { rows: items } = await client.query<{
-      price: string;
-      stock: number;
-      quantity: number;
-    }>(
-      `SELECT p.price, COALESCE(p.stock, 0) AS stock, c.quantity
+    // Lock selected variants and read their current prices and stock.
+    const { rows: items } = await client.query<CheckoutItem>(
+      `SELECT
+         p.id AS product_id,
+         pv.id AS variant_id,
+         p.title,
+         pv.price,
+         pv.stock,
+         c.quantity,
+         COALESCE((
+           SELECT json_agg(
+             json_build_object(
+               'name', pa.name,
+               'value', COALESCE(ao.value, vav.custom_value)
+             )
+             ORDER BY pa.id
+           )
+           FROM variant_attribute_values vav
+           JOIN product_attributes pa
+             ON pa.id = vav.attribute_id
+           LEFT JOIN attribute_options ao
+             ON ao.id = vav.option_id
+           WHERE vav.variant_id = pv.id
+         ), '[]'::json) AS variant_snapshot,
+         COALESCE(c.selected_attributes, '{}'::jsonb)
+           AS selected_attributes
        FROM cart_items c
-       JOIN products p ON p.id = c.product_id
+       JOIN products p
+         ON p.id = c.product_id
+       JOIN product_variants pv
+         ON pv.id = c.variant_id
+        AND pv.product_id = c.product_id
        WHERE c.user_id = $1
-       ORDER BY p.id
-       FOR NO KEY UPDATE OF p`,
+       ORDER BY pv.id
+       FOR UPDATE OF pv`,
       [userId],
     );
 
@@ -114,10 +182,26 @@ async function checkout(
       );
     }
 
+    // Lock products in a consistent order before synchronizing legacy stock.
+    const productIds = [...new Set(items.map((item) => item.product_id))];
+
+    await client.query(
+      `SELECT id
+       FROM products
+       WHERE id = ANY($1::int[])
+       ORDER BY id
+       FOR NO KEY UPDATE`,
+      [productIds],
+    );
+
     let total = 0n;
 
     for (const item of items) {
-      if (item.quantity < 1 || item.quantity > item.stock) {
+      if (
+        item.quantity < 1 ||
+        item.stock < 0 ||
+        item.quantity > item.stock
+      ) {
         throw outOfStock();
       }
 
@@ -142,28 +226,66 @@ async function checkout(
       [userId, decimal(total), customer.address, selectedPaymentMethod],
     );
 
-    await client.query(
-      `INSERT INTO order_items
-        (order_id, product_id, name, quantity, unit_price)
-       SELECT $2, p.id, p.title, c.quantity, p.price
-       FROM cart_items c
-       JOIN products p ON p.id = c.product_id
-       WHERE c.user_id = $1
-       ORDER BY p.id`,
-      [userId, orderId],
-    );
+    // Store a permanent snapshot of all purchased attributes.
+    for (const item of items) {
+      const snapshot = buildVariantSnapshot(
+        item.variant_snapshot,
+        item.selected_attributes,
+      );
 
+      await client.query(
+        `INSERT INTO order_items
+          (
+            order_id,
+            product_id,
+            variant_id,
+            name,
+            quantity,
+            unit_price,
+            variant_snapshot
+          )
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+        [
+          orderId,
+          item.product_id,
+          item.variant_id,
+          item.title,
+          item.quantity,
+          item.price,
+          JSON.stringify(snapshot),
+        ],
+      );
+    }
+
+    // Deduct inventory from the exact purchased variants.
+    for (const item of items) {
+      const result = await client.query(
+        `UPDATE product_variants
+         SET stock = stock - $2
+         WHERE id = $1
+           AND stock >= $2`,
+        [item.variant_id, item.quantity],
+      );
+
+      if (result.rowCount !== 1) {
+        throw outOfStock();
+      }
+    }
+
+    // Keep products.stock synchronized for older Flutter screens and APIs.
     await client.query(
       `UPDATE products p
-       SET stock = p.stock - c.quantity
-       FROM cart_items c
-       WHERE c.user_id = $1
-         AND p.id = c.product_id`,
-      [userId],
+       SET stock = (
+         SELECT COALESCE(SUM(pv.stock), 0)
+         FROM product_variants pv
+         WHERE pv.product_id = p.id
+       )
+       WHERE p.id = ANY($1::int[])`,
+      [productIds],
     );
 
-    // Clear the cart immediately only for Cash on Delivery.
-    // Online payments keep the cart until Safepay confirms payment.
+    // COD clears the cart immediately.
+    // Online payment retains it until Safepay confirms payment.
     if (selectedPaymentMethod === 'Cash on Delivery') {
       await client.query(
         'DELETE FROM cart_items WHERE user_id = $1',
@@ -171,7 +293,6 @@ async function checkout(
       );
     }
 
-    // Include the unpaid card order internally so checkout can continue.
     const [order] = await readOrders(
       client,
       userId,
@@ -187,28 +308,87 @@ async function restoreStock(
   client: PoolClient,
   orderId: number,
 ): Promise<void> {
-  await client.query(
-    `SELECT id FROM products
-     WHERE id IN (
-       SELECT product_id FROM order_items WHERE order_id = $1
-     )
-     ORDER BY id
-     FOR NO KEY UPDATE`,
-    [orderId],
-  );
-
   try {
+    // Resolve legacy order items without variant_id to their default variant.
+    const { rows: targets } = await client.query<{ variant_id: number }>(
+      `SELECT DISTINCT
+         COALESCE(oi.variant_id, default_variant.id) AS variant_id
+       FROM order_items oi
+       LEFT JOIN LATERAL (
+         SELECT pv.id
+         FROM product_variants pv
+         WHERE pv.product_id = oi.product_id
+           AND pv.is_default = true
+         LIMIT 1
+       ) default_variant ON oi.variant_id IS NULL
+       WHERE oi.order_id = $1
+         AND oi.product_id IS NOT NULL
+         AND COALESCE(oi.variant_id, default_variant.id) IS NOT NULL`,
+      [orderId],
+    );
+
+    const variantIds = targets.map((row) => row.variant_id);
+
+    if (variantIds.length === 0) return;
+
+    // Lock variants in a consistent order.
+    await client.query(
+      `SELECT id
+       FROM product_variants
+       WHERE id = ANY($1::bigint[])
+       ORDER BY id
+       FOR UPDATE`,
+      [variantIds],
+    );
+
+    // Restore each order item's quantity to its original variant.
+    await client.query(
+      `WITH restored AS (
+         SELECT
+           COALESCE(oi.variant_id, default_variant.id) AS variant_id,
+           SUM(oi.quantity)::bigint AS quantity
+         FROM order_items oi
+         LEFT JOIN LATERAL (
+           SELECT pv.id
+           FROM product_variants pv
+           WHERE pv.product_id = oi.product_id
+             AND pv.is_default = true
+           LIMIT 1
+         ) default_variant ON oi.variant_id IS NULL
+         WHERE oi.order_id = $1
+           AND oi.product_id IS NOT NULL
+           AND COALESCE(oi.variant_id, default_variant.id) IS NOT NULL
+         GROUP BY COALESCE(oi.variant_id, default_variant.id)
+       )
+       UPDATE product_variants pv
+       SET stock = pv.stock + restored.quantity
+       FROM restored
+       WHERE pv.id = restored.variant_id`,
+      [orderId],
+    );
+
+    const { rows: products } = await client.query<{ product_id: number }>(
+      `SELECT DISTINCT product_id
+       FROM order_items
+       WHERE order_id = $1
+         AND product_id IS NOT NULL`,
+      [orderId],
+    );
+
+    const productIds = products.map((row) => row.product_id);
+
+    if (productIds.length === 0) return;
+
+    // Synchronize the old product stock field.
     await client.query(
       `UPDATE products p
-       SET stock = COALESCE(p.stock, 0) + restored.quantity
-       FROM (
-         SELECT product_id, SUM(quantity) AS quantity
-         FROM order_items
-         WHERE order_id = $1
-         GROUP BY product_id
-       ) restored
-       WHERE p.id = restored.product_id`,
-      [orderId],
+       SET stock = (
+         SELECT COALESCE(SUM(pv.stock), 0)
+         FROM product_variants pv
+         WHERE pv.product_id = p.id
+       )
+       WHERE p.id = ANY($1::int[])`,
+      [productIds],
     );
   } catch (error) {
     if (errorCode(error) === '22003') {
@@ -305,8 +485,6 @@ async function changeStatus(
         current.payment_method === 'Credit Card' &&
         current.payment_status === 'Pending';
 
-      // Unpaid card orders cannot be processed.
-      // Customers may cancel their own pending card orders.
       if (
         current.payment_method === 'Credit Card' &&
         current.payment_status !== 'Paid' &&
@@ -338,8 +516,6 @@ async function changeStatus(
       );
     }
 
-    // Keep the response available for the cancellation operation,
-    // even if this card order is hidden from the customer's order list.
     const [order] = await readOrders(
       client,
       userId,
@@ -373,8 +549,13 @@ orderRoutes.get('/:id/payment-status', async (req, res) => {
     payment_status: string;
     payment_reference: string | null;
   }>(
-    `SELECT id, total, currency, payment_method,
-            payment_status, payment_reference
+    `SELECT
+       id,
+       total,
+       currency,
+       payment_method,
+       payment_status,
+       payment_reference
      FROM orders
      WHERE id = $1 AND user_id = $2`,
     [orderId, userId],

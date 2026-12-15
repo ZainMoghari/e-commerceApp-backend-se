@@ -58,8 +58,8 @@ app.use('/api', (_req, res, next) => {
 // Safepay webhook must receive the raw request body.
 app.use('/api/webhooks/safepay', safepayWebhookRoutes);
 
-// Parse JSON for all other API routes.
-app.use(express.json({ limit: '32kb' }));
+// Allow compressed product images to be sent to Gemini.
+app.use(express.json({ limit: '8mb' }));
 
 app.get('/', (_req, res) => {
   res.json({ message: 'Hyper Shop API' });

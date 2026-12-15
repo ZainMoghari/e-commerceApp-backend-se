@@ -5,6 +5,7 @@ import { v2 as cloudinary } from 'cloudinary';
 import { database } from '../config/db';
 import { authenticate, authorize } from '../middleware/auth.middleware';
 import { ApiError } from '../middleware/error.middleware';
+import { verifyProductImage } from '../services/gemini.service';
 import {
   bodyObject,
   id,
@@ -20,6 +21,53 @@ const admin = authorize('admin');
 
 const productFields =
   'id, title, subtitle, price, image, COALESCE(stock, 0) AS stock';
+
+// Verify a product image with Gemini before uploading it to Cloudinary.
+productRoutes.post(
+  '/admin/products/verify-image',
+  authenticate,
+  admin,
+  async (req, res) => {
+    const body = bodyObject(req.body);
+
+    if (typeof body.imageBase64 !== 'string') {
+      throw new ApiError(
+        400,
+        'A product image is required.',
+        'INVALID_IMAGE',
+      );
+    }
+
+    if (typeof body.mimeType !== 'string') {
+      throw new ApiError(
+        400,
+        'An image MIME type is required.',
+        'INVALID_IMAGE_TYPE',
+      );
+    }
+
+    const title = requiredText(
+      body.title,
+      'a product name',
+      150,
+    );
+
+    const description = requiredText(
+      body.description,
+      'a description',
+      5000,
+    );
+
+    const result = await verifyProductImage(
+      body.imageBase64,
+      body.mimeType,
+      title,
+      description,
+    );
+
+    res.json(result);
+  },
+);
 
 // Generate a secure Cloudinary upload signature for admins.
 productRoutes.post(
@@ -158,7 +206,9 @@ productRoutes.patch(
         body.subtitle === undefined
           ? null
           : requiredText(body.subtitle, 'a description', 5000),
-        body.price === undefined ? null : price(body.price),
+        body.price === undefined
+          ? null
+          : price(body.price),
         body.stock === undefined
           ? null
           : integer(body.stock, 'stock', 0),

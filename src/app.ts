@@ -63,6 +63,15 @@ app.use('/api/webhooks/safepay', safepayWebhookRoutes);
 // Allow compressed product images to be sent to Gemini.
 app.use(express.json({ limit: '8mb' }));
 
+app.get('/health', async (_req, res) => {
+  try {
+    await database().query('SELECT 1 FROM store_settings WHERE id AND card_tax_rate_bps IS NOT NULL');
+    res.json({ status: 'ok' });
+  } catch {
+    res.status(503).json({ status: 'unavailable' });
+  }
+});
+
 app.get('/', (_req, res) => {
   res.json({ message: 'Hyper Shop API' });
 });

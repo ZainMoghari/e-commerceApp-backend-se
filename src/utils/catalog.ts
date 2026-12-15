@@ -13,7 +13,7 @@ export const variantImage = `(SELECT vi.image_url FROM variant_images vi
 export const catalogImage = `COALESCE(${mainImage}, (
   SELECT vi.image_url FROM product_variants v JOIN variant_images vi ON vi.variant_id = v.id
   WHERE v.product_id = p.id AND v.is_active AND btrim(vi.image_url) <> ''
-  ORDER BY v.is_default DESC, v.id, vi.sort_order LIMIT 1
+  ORDER BY v.id, vi.sort_order LIMIT 1
 ))`;
 
 // A store day is based on the order's placement time in Pakistan.
@@ -26,7 +26,7 @@ export const salesToday = `
   ) store_day
   WHERE o.created_at >= (store_day.midnight AT TIME ZONE 'Asia/Karachi')
     AND o.created_at < ((store_day.midnight + interval '1 day') AT TIME ZONE 'Asia/Karachi')
-  AND o.status IN ('Pending', 'Processing', 'Ready for Delivery', 'Shipped', 'Completed')
+  AND o.order_number IS NOT NULL AND o.status <> 'Cancelled'
     AND o.payment_status <> 'Failed'
     AND ((o.payment_method = 'Credit Card' AND o.payment_status = 'Paid')
       OR (o.payment_method = 'Cash on Delivery' AND o.status = 'Completed'))
@@ -43,7 +43,7 @@ export function reviewEligibility(productId: string, userId: string) {
   return `EXISTS (
     SELECT 1 FROM order_items oi JOIN orders o ON o.id = oi.order_id
     WHERE oi.product_id = ${productId} AND o.user_id = ${userId}
-      AND o.status = 'Completed'
+      AND o.order_number IS NOT NULL AND o.status = 'Completed'
       AND o.payment_status <> 'Failed'
       AND (o.payment_method = 'Cash on Delivery' OR o.payment_status = 'Paid')
   )`;

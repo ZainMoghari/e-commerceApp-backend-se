@@ -8,9 +8,8 @@ import { ApiError } from '../middleware/error.middleware';
 import { outOfStock, withLockedCart } from '../utils/cart';
 import { cents, decimal } from '../utils/money';
 import { bodyObject, id, integer } from '../utils/validation';
-import { catalogImage, mainImage, variantImage } from '../utils/catalog';
-import { readStore } from './store.routes';
-import { taxRates } from '../utils/invoice';
+import { catalogImage, variantImage } from '../utils/catalog';
+import { readStore, storeTaxRates } from './store.routes';
 
 export const cartRoutes = Router();
 
@@ -61,7 +60,7 @@ async function readCart(client: Pool | PoolClient, userId: number) {
        p.title,
        p.subtitle,
        pv.price,
-       COALESCE(${variantImage}, ${mainImage}) AS image,
+       COALESCE(${variantImage}, ${catalogImage}) AS image,
        CASE WHEN pv.is_active THEN pv.stock ELSE 0 END AS stock,
        pv.id AS "variantId",
        COALESCE((
@@ -116,12 +115,13 @@ async function readCart(client: Pool | PoolClient, userId: number) {
     },
   );
 
+  const store = await readStore(client);
   return {
     items,
     totalItems,
     total: decimal(total),
-    deliveryFee: (await readStore(client)).deliveryFee,
-    taxRates,
+    deliveryFee: store.deliveryFee,
+    taxRates: storeTaxRates(store),
   };
 }
 

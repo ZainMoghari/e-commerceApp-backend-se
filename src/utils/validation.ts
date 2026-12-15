@@ -37,6 +37,15 @@ export function address(value: unknown): string {
   return requiredText(value, 'a delivery address', 1000);
 }
 
+export function phoneNumber(value: unknown): string | null {
+  if (value == null || value === '') return null;
+  const phone = requiredText(value, 'a contact number', 30);
+  if (!/^\+?[\d ()-]+$/.test(phone) || !/^\d{7,15}$/.test(phone.replace(/\D/g, ''))) {
+    throw new ApiError(422, 'Enter a valid contact number.', 'INVALID_PHONE');
+  }
+  return phone;
+}
+
 export function integer(value: unknown, field: string, min: number, max = maxInteger): number {
   if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
     throw new ApiError(422, `Enter a whole number for ${field} between ${min} and ${max}.`,

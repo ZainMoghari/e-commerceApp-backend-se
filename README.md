@@ -53,6 +53,7 @@ For a compiled local run, use `npm.cmd run build` followed by `npm.cmd start`.
 | Check | Expected result |
 | --- | --- |
 | `GET http://localhost:3000/` | API name |
+| `GET http://localhost:3000/health` | Database and schema health |
 | `GET http://localhost:3000/api/test` | `{"status":"ok"}` |
 | `GET http://localhost:3000/api/db-test` | `{"status":"connected"}` or a generic `503` JSON error |
 
@@ -60,11 +61,13 @@ Import [the Postman collection](postman/Hyper-Shop.postman_collection.json) and 
 
 `npm.cmd test` runs the HTTP and service tests. To include the PostgreSQL integration cases, create a dedicated local PostgreSQL database named `ecommerce_test` and set `TEST_DATABASE_URL` to `postgresql://<user>:<password>@127.0.0.1:<port>/ecommerce_test`. Percent-encode special characters in the URL. The suite loads [test/schema.sql](test/schema.sql) and the catalog migration into a unique schema, then drops that schema after the run. External image providers are stubbed in the integration tests.
 
-## Catalog migration
+## PostgreSQL migrations
 
 Before deploying the updated backend, point the `DB_*` variables at the target store database and run `npm.cmd run db:migrate:catalog` from this directory. [001_catalog.sql](migrations/001_catalog.sql) runs in a transaction. It adds variant names and galleries, verified image records, product ratings, and catalog indexes. It creates an unnamed default variant with the same price and stock for any older product that has no variants. Existing product, variant, cart, and order IDs are retained.
 
 [002_store_operations.sql](migrations/002_store_operations.sql) adds store settings, invoice and image snapshots, delivery assignments and tracking, the delivery role, and review text. Apply it independently with `npm.cmd run db:migrate:catalog -- 002_store_operations.sql` on a database that already has migration 001. The migration seeds the store profile and PKR 200 fee and leaves the phone and hours unset. Legacy order snapshots retain their original total. The migration uses a short lock timeout and rolls back on failure.
+
+On a database already running store operations, run `npm.cmd run db:migrate:catalog -- 003_checkout_delivery.sql` before deploying checkout changes. [003_checkout_delivery.sql](migrations/003_checkout_delivery.sql) restores legacy pending card reservations, retains internal IDs and tracker references, and numbers confirmed orders per customer. The migration adds payment attempts, configurable tax rates, and invoice protection.
 
 ## Catalog API
 
@@ -102,7 +105,9 @@ Login returns a random bearer token and the user. The database stores the token'
 
 Each customer has an independent cart. Cart totals use current product prices. Stock stays available to all customers until checkout commits. Checkout accepts `{"paymentMethod":"Cash on Delivery"}` and reads the delivery address, cart, inventory and prices from PostgreSQL. A transaction takes row locks, saves the order and historical details, deducts inventory and clears the cart before returning success.
 
-Customers can cancel their own Pending or Processing COD and unpaid card orders. Paid card cancellations require store support. Eligible cancellation restores stock in the same transaction. Valid late card payment notifications on cancelled orders set the order's refund status to manual review. The current integration does not initiate or confirm refunds.
+Card checkout returns an `attemptId` and hosted `checkoutUrl`. Customers can poll `GET /orders/payment-attempts/:id` or close their checkout with `POST /orders/payment-attempts/:id/cancel`. A signed Safepay capture or server-side Tracker verification creates the numbered order and deducts stock in one transaction. Retrying a live checkout with the same cart and delivery details reuses its tracker. Once Safepay's hosted authorization expires, the backend checks the old tracker before opening a replacement.
+
+Customers can cancel their own Pending or Processing orders. A cancellation restores stock once. The backend requests eligible card refunds through Safepay and records an unconfirmed provider result for admin review. Admins can check refunds from unfulfilled attempts and reconcile a provider result using the Payment refunds screen. Late captures after cancellation or when inventory is unavailable enter the same refund workflow.
 
 The order invoice contains subtotal, delivery fee, tax in basis points, tax amount, and total. The backend computes these using integer paisa, rounds tax once on the merchandise subtotal, and passes the saved card total to Safepay. The cart exposes its subtotal, current delivery fee and both rates. Cart checkout can send its expected total for stale quote detection. Existing order totals and payment references remain usable after migration.
 
@@ -110,12 +115,12 @@ The order invoice contains subtotal, delivery fee, tax in basis points, tax amou
 
 | Method and path | Contract |
 | --- | --- |
-| `GET /store-settings` | Public store name, delivery name, address, optional phone and hours, and delivery fee. |
-| `PUT /admin/store-settings` | Admin validates and updates the store profile and future order delivery fee. |
+| `GET /store-settings` | Public store name, delivery name, address, optional phone and hours, delivery fee, and card/COD tax in basis points. |
+| `PUT /admin/store-settings` | Admin validates and updates the store profile and future order delivery fee and tax rates. |
 | `GET /cart/recommendations` | Customer recommendations favor in-stock products in cart categories and exclude products already in the cart. |
 | `GET /admin/delivery-staff`, `POST /admin/delivery-staff`, `PATCH /admin/delivery-staff/:id` | List, create, and manage delivery-only accounts. Deactivation revokes their sessions. |
 | `PUT /admin/orders/:id/delivery` | Assign active staff or clear an assignment before shipment. |
-| `GET /delivery/orders`, `PATCH /delivery/orders/:id/status` | Delivery staff read their assignments and move them from Ready for Delivery to Shipped to Completed. |
+| `GET /delivery/orders`, `PATCH /delivery/orders/:id/status` | Delivery staff read their assignments and move them from Ready for Delivery to Picked Up, Out for Delivery, then Completed. |
 
 Configure the real store phone and working hours in Store Settings. Create delivery accounts for actual staff and assign an order before handing it off. No additional deployment secrets are required for these features.
 

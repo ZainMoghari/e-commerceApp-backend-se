@@ -10,9 +10,10 @@ export interface User {
   email: string;
   role: Role;
   address: string | null;
+  phone?: string | null;
 }
 
-export const userFields = 'id, name, email, role, address';
+export const userFields = 'id, name, email, role, address, phone';
 
 export async function createAccount(
   name: string, email: string, password: string, address: string | null, role: Role,

@@ -47,6 +47,7 @@ interface Order {
   total: string;
   status: string;
   canCancel: boolean;
+  orderNumber: number;
 }
 
 const testUrl = process.env.TEST_DATABASE_URL;
@@ -171,6 +172,18 @@ process.env.SAFEPAY_WEBHOOK_SECRET = 'test-safepay-webhook-secret';
     await db.query(readFileSync('test/schema.sql', 'utf8'));
     await db.query(readFileSync('migrations/001_catalog.sql', 'utf8'));
     await db.query(readFileSync('migrations/002_store_operations.sql', 'utf8'));
+    const legacy = await db.query<{ id: number }>(
+      `WITH buyer AS (
+         INSERT INTO users (name, email, password_hash, role) VALUES ('Legacy', 'legacy@example.test', 'fixture', 'customer')
+         RETURNING id
+       )
+       INSERT INTO orders (user_id, total, status, delivery_address, payment_method)
+       SELECT id, 20, 'Shipped', 'Legacy address', 'Cash on Delivery' FROM buyer RETURNING id`,
+    );
+    await db.query(`INSERT INTO orders (user_id, total, status, delivery_address, payment_method, payment_reference)
+      SELECT user_id, 22, 'Pending', 'Legacy address', 'Credit Card', 'legacy-abandoned-tracker'
+      FROM orders WHERE id = $1`, [legacy.rows[0].id]);
+    await db.query(readFileSync('migrations/003_checkout_delivery.sql', 'utf8'));
 
     const { default: app } = await import('../src/app.js');
     const { close, request } = await startHttp(app);
@@ -229,6 +242,26 @@ const sendSafepayWebhook = (
     let whiteVariantId: number;
 
     let order: Order;
+    let testDriver: { id: number; token: string } | undefined;
+    async function deliver(orderId: number) {
+      if (!testDriver) {
+        const result = await request<{ id: number }>('POST', api + '/admin/delivery-staff', {
+          token: admin, body: { name: 'Test driver', email: 'driver@example.test', password: credentials.password },
+        });
+        assert.equal(result.status, 201);
+        testDriver = { id: result.body.id, token: (await login('driver@example.test')).body.token };
+      }
+      assert.equal((await setStatus(orderId, 'Ready for Delivery')).status, 200);
+      assert.equal((await request('PUT', api + '/admin/orders/' + orderId + '/delivery',
+        { token: admin, body: { staffId: testDriver.id } })).status, 200);
+      for (const status of ['Picked Up', 'Out for Delivery', 'Completed']) {
+        const result = await request<Order>('PATCH', api + '/delivery/orders/' + orderId + '/status',
+          { token: testDriver.token, body: { status } });
+        assert.equal(result.status, 200, JSON.stringify(result.body));
+      }
+    }
+
+
 
     const defaultVariantId = async (
   productId: number,
@@ -312,6 +345,26 @@ const sendSafepayWebhook = (
         .toFixed(2),
     });
 
+    await t.test('migrated order remains accessible using its original ID', async () => {
+      const legacyOrder = legacy.rows[0].id;
+      const token = randomBytes(32).toString('base64url');
+      await db.query(
+        `INSERT INTO sessions (user_id, token_hash, expires_at)
+         SELECT user_id, $2, now() + interval '1 day' FROM orders WHERE id = $1`,
+        [legacyOrder, tokenHash(token)],
+      );
+      const result = await request<Order>('GET', api + '/orders/' + legacyOrder, { token });
+      assert.equal(result.status, 200);
+      assert.equal(result.body.id, legacyOrder);
+      assert.equal(result.body.status, 'Out for Delivery');
+      assert.equal(result.body.orderNumber, 1);
+      const history = await request<Order[]>('GET', api + '/orders', { token });
+      assert.deepEqual(history.body.map((order) => order.id), [legacyOrder]);
+      const abandoned = await db.query("SELECT order_number, status FROM orders WHERE payment_reference = 'legacy-abandoned-tracker'");
+      assert.deepEqual(abandoned.rows[0], { order_number: null, status: 'Cancelled' });
+      await db.query('DELETE FROM orders WHERE id = $1', [legacyOrder]);
+    });
+
     await t.test(
       'database health, registration, normalized duplicates, and opaque sessions',
       async () => {
@@ -345,6 +398,7 @@ const sendSafepayWebhook = (
           email: credentials.email,
           role: 'customer',
           address: credentials.address,
+          phone: null,
         });
 
         const stored = (
@@ -1344,6 +1398,9 @@ assert.equal(emptyCheckout.status, 409);
         const { items: snapshots, ...placedOrder } = order;
         assert.deepEqual(placedOrder, {
   id: order.id,
+  orderNumber: 1,
+  deliveryPhone: null,
+  deliveryNotes: null,
   email: credentials.email,
   recipient: credentials.name,
   total: '200.46',
@@ -1476,7 +1533,7 @@ assert.equal(emptyCheckout.status, 409);
 
         assert.deepEqual(
           results.map((result) => result.status).sort(),
-          [200, 409],
+          [200, 200],
         );
 
         assert.deepEqual(
@@ -1586,7 +1643,7 @@ assert.equal(emptyCheckout.status, 409);
 
         assert.equal(
           (await setStatus(winner.id, 'Completed')).status,
-          409,
+          422,
         );
 
         const processing = await setStatus(winner.id, 'Processing');
@@ -1624,10 +1681,7 @@ assert.equal(emptyCheckout.status, 409);
           200,
         );
 
-        assert.equal(
-          (await setStatus(finalOrder.id, 'Completed')).body.status,
-          'Completed',
-        );
+        await deliver(finalOrder.id);
 
         assert.equal(
           (await setStatus(finalOrder.id, 'Cancelled')).status,
@@ -1668,220 +1722,130 @@ assert.equal(emptyCheckout.status, 409);
         );
       },
     );
-    await t.test(
-      'Safepay webhook verifies signatures, confirms payment and handles duplicates',
-      async () => {
-        const variantId = await defaultVariantId(product.id);
+    await t.test('Safepay attempts are private, idempotent and use checkout snapshots', async () => {
+      buyer = (await login(credentials.email)).body.token;
+      await request('DELETE', api + '/cart', { token: buyer });
+      await setStock(product.id, 12);
+      await add(buyer, product.id, 1);
+      const axios = require('node:module').createRequire(require.resolve('@sfpy/node-core'))('axios').default;
+      const adapter = axios.defaults.adapter;
+      const trackers = new Map<string, { reference: string; amount: number; state: string }>();
+      let refunds = 0;
+      axios.defaults.adapter = async (config: { url: string; data: string }) => {
+        let data;
+        const tracker = config.url.split('/').at(-1)!;
+        if (config.url.endsWith('/passport/v1/token')) data = 'passport-fixture';
+        else if (config.url.endsWith('/refund')) {
+          refunds++;
+          data = { tracker: { token: config.url.split('/').at(-2), state: 'TRACKER_REFUNDED' } };
+        } else if (config.url.includes('/reporter/')) {
+          const current = trackers.get(tracker)!;
+          data = { token: tracker, state: current.state, metadata: { order_id: { value: current.reference } },
+            purchase_totals: { base_amount: { currency: 'PKR', amount: current.amount } } };
+        } else {
+          const payload = JSON.parse(config.data);
+          const token = 'tracker-' + (trackers.size + 1);
+          trackers.set(token, { reference: payload.metadata.order_id, amount: payload.amount, state: 'TRACKER_STARTED' });
+          data = { tracker: { token } };
+        }
+        return { status: 200, statusText: 'OK', headers: {}, config, data: { data } };
+      };
 
-        // Create a pending online order for testing.
-        const orderResult = await db.query<{ id: number }>(
-          `INSERT INTO orders (
-             user_id,
-             total,
-             status,
-             delivery_address,
-             payment_method,
-             payment_status,
-             currency,
-             payment_reference,
-             created_at
-           )
-           VALUES ($1, 12.34, 'Pending', 'Test address',
-                   'Credit Card', 'Pending', 'PKR',
-                   'test-tracker-token', now())
-           RETURNING id`,
-          [customer.id],
-        );
-
-        const testOrderId = orderResult.rows[0].id;
-
-        await db.query(
-          `INSERT INTO order_items (
-             order_id, product_id, variant_id,
-             name, quantity, unit_price
-           )
-           VALUES ($1, $2, $3, $4, 1, 12.34)`,
-          [testOrderId, product.id, variantId, product.title],
-        );
-
-        // Three items in the cart; one was ordered.
-        await db.query(
-          `INSERT INTO cart_items (
-             user_id, product_id, variant_id, quantity
-           )
-           VALUES ($1, $2, $3, 3)
-           ON CONFLICT (user_id, variant_id)
-           DO UPDATE SET quantity = 3`,
-          [customer.id, product.id, variantId],
-        );
-
-        const payload = {
-          token: randomUUID(),
-          merchant_api_key: process.env.SAFEPAY_API_KEY,
-          type: 'payment.succeeded',
-          data: {
-            tracker: 'test-tracker-token',
-            state: 'TRACKER_ENDED',
-            amount: 1234,
-            currency: 'PKR',
-            metadata: {
-              order_id: String(testOrderId),
-            },
-          },
+      type Started = { attemptId: string; orderId: number | null; orderNumber: number; checkoutUrl: string; paymentStatus: string };
+      const start = () => request<Started>('POST', api + '/orders', {
+        token: buyer, body: { paymentMethod: 'Credit Card' },
+      });
+      const attemptRoute = (id: string) => api + '/orders/payment-attempts/' + id;
+      const payload = (tracker: string, kind = 'payment.succeeded') => {
+        const info = trackers.get(tracker)!;
+        return {
+          token: randomUUID(), merchant_api_key: process.env.SAFEPAY_API_KEY, type: kind,
+          data: { tracker, state: 'TRACKER_ENDED', currency: 'PKR', amount: info.amount,
+            metadata: { order_id: info.reference } },
         };
+      };
+      const initial = (await list(buyer)).body;
+      const initialAdmin = await request<Order[]>('GET', api + '/admin/orders', { token: admin });
+      try {
+        const [a, b] = await Promise.all([start(), start()]);
+        const started = [a, b].find((entry) => entry.status === 201)!;
+        assert(started?.body.attemptId, JSON.stringify([a.body, b.body]));
+        assert.equal(trackers.size, 1);
+        assert.equal(started.body.orderId, null);
+        assert.equal(await stock(product.id), 12);
+        assert.deepEqual((await list(buyer)).body, initial);
+        assert.deepEqual((await request<Order[]>('GET', api + '/admin/orders', { token: admin })).body, initialAdmin.body);
+        const route = attemptRoute(started.body.attemptId);
+        assert.equal((await request('GET', route, { token: secondBuyer })).status, 404);
+        assert.equal((await request('POST', route + '/cancel', { token: buyer })).status, 200);
+        assert.deepEqual((await list(buyer)).body, initial);
 
-        // A fake signature must be rejected.
-        const invalidSignature = await sendSafepayWebhook(
-          payload,
-          '0'.repeat(128),
-        );
-
-        assert.equal(invalidSignature.status, 401);
-                // A webhook without a signature must be rejected.
-        const missingSignature = await request(
-          'POST',
-          '/api/webhooks/safepay',
-          {
-            raw: JSON.stringify(payload),
-          },
-        );
-
-        assert.equal(missingSignature.status, 400);
-                // A webhook with the wrong merchant API key must be rejected.
-        const wrongMerchantPayload = {
-          ...payload,
-          token: randomUUID(),
-          merchant_api_key: 'wrong-merchant-api-key',
-        };
-
-        const wrongMerchant = await sendSafepayWebhook(
-          wrongMerchantPayload,
-        );
-
-        assert.equal(wrongMerchant.status, 400);
-        assert.deepEqual(wrongMerchant.body, {
-          message: 'Invalid Safepay event.',
+        const retry = await start();
+        assert.equal(retry.body.attemptId, started.body.attemptId);
+        assert.equal(trackers.size, 1);
+        const failed = await sendSafepayWebhook({
+          ...payload('tracker-1', 'payment.failed'),
+          data: { tracker: 'tracker-1', state: 'TRACKER_ENROLLED', metadata: {} },
         });
-                // Non-success events must be acknowledged but not processed.
-        const unsuccessfulPayload = {
-          ...payload,
-          token: randomUUID(),
-          type: 'payment.failed',
-        };
+        assert.equal(failed.status, 200);
+        assert.equal((await request<Started>('GET', route, { token: buyer })).body.paymentStatus, 'Failed');
+        assert.equal((await request<Cart>('GET', api + '/cart', { token: buyer })).body.totalItems, 1);
+        assert.deepEqual((await list(buyer)).body, initial);
 
-        const unsuccessful = await sendSafepayWebhook(
-          unsuccessfulPayload,
-        );
+        assert.equal((await start()).body.attemptId, started.body.attemptId);
+        await add(buyer, product.id, 2);
+        const event = payload('tracker-1');
+        assert.equal((await sendSafepayWebhook(event, '0'.repeat(128))).status, 401);
+        assert.equal((await sendSafepayWebhook({ ...event, merchant_api_key: 'wrong' })).status, 400);
+        assert.equal((await sendSafepayWebhook({ ...event, data: { ...event.data, amount: event.data.amount + 1 } })).status, 409);
+        const deliveries = await Promise.all([sendSafepayWebhook(event), sendSafepayWebhook(event),
+          sendSafepayWebhook({ ...event, token: randomUUID() })]);
+        assert(deliveries.every((entry) => entry.status === 200), JSON.stringify(deliveries.map(x => x.body)));
+        assert.equal((await sendSafepayWebhook(event)).body.duplicate, true);
+        const confirmed = (await request<Started>('GET', route, { token: buyer })).body;
+        assert.equal(confirmed.paymentStatus, 'Paid');
+        assert.equal(confirmed.orderNumber, Math.max(...initial.map((entry) => entry.orderNumber)) + 1);
+        assert.equal((await list(buyer)).body.length, initial.length + 1);
+        assert.equal((await request<Cart>('GET', api + '/cart', { token: buyer })).body.totalItems, 2);
+        assert.equal(await stock(product.id), 11);
+        assert.equal((await request('GET', api + '/orders/' + confirmed.orderId, { token: secondBuyer })).status, 404);
 
-        assert.equal(unsuccessful.status, 200);
-        assert.deepEqual(unsuccessful.body, {
-          received: true,
-          processed: false,
-        });
-        assert.deepEqual(missingSignature.body, {
-          message: 'Invalid webhook request.',
-        });
-        // A valid signature must confirm the payment.
-        const paid = await sendSafepayWebhook(payload);
+        const cancellations = await Promise.all([cancel(buyer, confirmed.orderId!), cancel(buyer, confirmed.orderId!)]);
+        assert(cancellations.every((entry) => entry.status === 200));
+        assert.equal(refunds, 1);
+        assert.equal(await stock(product.id), 12);
+        const refund = await request<Order & { refundStatus: string }>('GET', api + '/orders/' + confirmed.orderId, { token: buyer });
+        assert.equal(refund.body.refundStatus, 'Refunded');
 
-        assert.equal(paid.status, 200);
-        assert.deepEqual(paid.body, {
-          received: true,
-          paid: true,
-        });
+        const late = await start();
+        assert.equal(late.status, 201);
+        await request('POST', attemptRoute(late.body.attemptId) + '/cancel', { token: buyer });
+        assert.equal((await sendSafepayWebhook(payload('tracker-2'))).status, 200);
+        assert.equal(refunds, 2);
+        assert.equal((await list(buyer)).body.length, initial.length + 1);
+        assert.equal(await stock(product.id), 12);
 
-        const savedOrder = await db.query(
-          `SELECT payment_status
-           FROM orders
-           WHERE id = $1`,
-          [testOrderId],
-        );
+        const expired = await start();
+        assert.equal(expired.status, 201);
+        await db.query("UPDATE payment_attempts SET expires_at = now() - interval '1 second' WHERE id = $1",
+          [expired.body.attemptId]);
+        const expiredStatus = await request<Started>('GET', attemptRoute(expired.body.attemptId), { token: buyer });
+        assert.equal(expiredStatus.body.paymentStatus, 'Expired');
+        assert.equal((await list(buyer)).body.length, initial.length + 1);
 
-        assert.equal(
-          savedOrder.rows[0].payment_status,
-          'Paid',
-        );
-
-        // Only the ordered quantity should be removed.
-        const remainingCart = await db.query(
-          `SELECT quantity
-           FROM cart_items
-           WHERE user_id = $1 AND variant_id = $2`,
-          [customer.id, variantId],
-        );
-
-        assert.equal(
-          Number(remainingCart.rows[0].quantity),
-          2,
-        );
-
-        // Replaying the same event must not process it again.
-        const duplicate = await sendSafepayWebhook(payload);
-
-        assert.equal(duplicate.status, 200);
-        assert.deepEqual(duplicate.body, {
-          received: true,
-          duplicate: true,
-        });
-        // A cancelled order must never become paid.
-const cancelledOrderResult = await db.query<{ id: number }>(
-  `INSERT INTO orders (
-     user_id,
-     total,
-     status,
-     delivery_address,
-     payment_method,
-     payment_status,
-     currency,
-     payment_reference,
-     created_at
-   )
-   VALUES ($1, 12.34, 'Cancelled', 'Test address',
-           'Credit Card', 'Failed', 'PKR',
-           'cancelled-tracker-token', now())
-   RETURNING id`,
-  [customer.id],
-);
-
-const cancelledOrderId = cancelledOrderResult.rows[0].id;
-
-const cancelledPayload = {
-  ...payload,
-  token: randomUUID(),
-  data: {
-    ...payload.data,
-    tracker: 'cancelled-tracker-token',
-    metadata: {
-      order_id: String(cancelledOrderId),
-    },
-  },
-};
-
-const cancelledResponse =
-  await sendSafepayWebhook(cancelledPayload);
-
-assert.equal(cancelledResponse.status, 200);
-assert.deepEqual(cancelledResponse.body, {
-  received: true,
-  paid: false,
-  cancelledOrder: true,
-  refundRequired: true,
-  message: 'Payment requires manual refund reconciliation.',
-});
-
-const cancelledStatus = await db.query(
-  `SELECT status, payment_status
-   FROM orders
-   WHERE id = $1`,
-  [cancelledOrderId],
-);
-
-assert.deepEqual(cancelledStatus.rows[0], {
-  status: 'Cancelled',
-  payment_status: 'Failed',
-});
-      },
-    );
+        const reporter = await start();
+        assert.equal(reporter.status, 201);
+        trackers.get('tracker-4')!.state = 'TRACKER_ENDED';
+        const verified = await request<Started>('GET', attemptRoute(reporter.body.attemptId), { token: buyer });
+        assert.equal(verified.status, 200);
+        assert.equal(verified.body.paymentStatus, 'Paid');
+        assert.equal(verified.body.orderNumber, confirmed.orderNumber + 1);
+        assert.equal((await list(buyer)).body.length, initial.length + 2);
+        assert.equal((await request<Cart>('GET', api + '/cart', { token: buyer })).body.totalItems, 0);
+      } finally {
+        axios.defaults.adapter = adapter;
+      }
+    });
     await t.test('category validation, verified galleries, and independent option stock', async (t) => {
       buyer = (await login(credentials.email)).body.token;
       const categoryPath = api + '/admin/categories';
@@ -2040,7 +2004,7 @@ assert.deepEqual(cancelledStatus.rows[0], {
       assert.equal((await metrics()).rating, null);
       assert.equal((await metrics()).soldToday, 0);
       assert.equal((await setStatus(order.body.id, 'Processing')).status, 200);
-      assert.equal((await setStatus(order.body.id, 'Completed')).status, 200);
+      await deliver(order.body.id);
       assert.equal((await review(buyer, 5)).status, 200);
 
       // Orders on either side of the store's midnight and across payment states.
@@ -2049,8 +2013,6 @@ assert.deepEqual(cancelledStatus.rows[0], {
            ('Credit Card', 'Pending', 'Paid', 0, 3),
            ('Credit Card', 'Pending', 'Paid', -1, 20),
            ('Credit Card', 'Cancelled', 'Paid', 0, 30),
-           ('Credit Card', 'Pending', 'Failed', 0, 40),
-           ('Credit Card', 'Pending', 'Pending', 0, 50),
            ('Cash on Delivery', 'Completed', 'Pending', 86400, 60)
          ), inserted AS (
            INSERT INTO orders
@@ -2064,7 +2026,7 @@ assert.deepEqual(cancelledStatus.rows[0], {
          SELECT id, $2, $3, $4, total::integer, 1 FROM inserted`,
         [customer.id, productId, before[1].id, title],
       );
-      assert.equal(placed.rowCount, 6);
+      assert.equal(placed.rowCount, 4);
       const summary = await metrics();
       assert.equal(summary.soldToday, 5);
       assert.equal(summary.rating, 5);
@@ -2156,7 +2118,7 @@ assert.deepEqual(cancelledStatus.rows[0], {
       assert.equal((await putSettings(buyer, settings.body)).status, 403);
       assert.equal((await putSettings(admin, { ...settings.body, phone: 'broken' })).status, 422);
       assert.equal((await putSettings(admin, { ...settings.body, deliveryFee: '-1' })).status, 422);
-      assert.equal((await putSettings(admin, { ...settings.body, deliveryFee: '175.05' })).status, 200);
+      assert.equal((await putSettings(admin, { ...settings.body, deliveryFee: '175.05', cardTaxRateBps: 600, codTaxRateBps: 1600 })).status, 200);
       const axios = require('node:module').createRequire(require.resolve('@sfpy/node-core'))('axios').default;
       const originalAdapter = axios.defaults.adapter;
       let cardAmount: number | undefined;
@@ -2174,14 +2136,15 @@ assert.deepEqual(cancelledStatus.rows[0], {
       };
       try {
         const card = await request<DeliveryOrder>('POST', api + '/orders', {
-          token: buyer, body: { paymentMethod: 'Credit Card', expectedTotal: '201.30' },
+          token: buyer, body: { paymentMethod: 'Credit Card', expectedTotal: '201.55' },
         });
         assert.equal(card.status, 201, JSON.stringify(card.body));
-        assert.equal(cardAmount, 20130);
+        assert.equal(cardAmount, 20155);
         assert.deepEqual(card.body.invoice, {
-          subtotal: '25.00', taxAmount: '1.25', taxRateBps: 500, deliveryFee: '175.05', total: '201.30',
+          subtotal: '25.00', taxAmount: '1.50', taxRateBps: 600, deliveryFee: '175.05', total: '201.55',
         });
-        assert.equal((await cancel(buyer, card.body.id)).status, 200);
+        const attempt = card.body as DeliveryOrder & { attemptId: string };
+        assert.equal((await request('POST', api + '/orders/payment-attempts/' + attempt.attemptId + '/cancel', { token: buyer })).status, 200);
       } finally {
         axios.defaults.adapter = originalAdapter;
       }
@@ -2192,7 +2155,7 @@ assert.deepEqual(cancelledStatus.rows[0], {
       const placed = await request<DeliveryOrder>('POST', api + '/orders', { token: buyer, body: checkoutBody });
       assert.equal(placed.status, 201);
       assert.deepEqual(placed.body.invoice, {
-        subtotal: '25.00', taxAmount: '3.75', taxRateBps: 1500, deliveryFee: '175.05', total: '203.80',
+        subtotal: '25.00', taxAmount: '4.00', taxRateBps: 1600, deliveryFee: '175.05', total: '204.05',
       });
       assert.equal(placed.body.items[0].image, 'https://example.test/blue-studio.png');
       assert.equal((await putSettings(admin, { ...settings.body, deliveryFee: '50.00' })).status, 200);
@@ -2224,19 +2187,27 @@ assert.deepEqual(cancelledStatus.rows[0], {
       assert.equal((await assign(buyer, first.body.id)).status, 403);
       assert.equal((await assign(admin, customer.id)).status, 422);
       assert.equal((await assign(admin, first.body.id)).status, 200);
-      assert.deepEqual((await assigned(staff)).body.map((entry) => entry.id), [orderId]);
+      assert.deepEqual((await assigned(staff)).body, []);
       assert.deepEqual((await assigned(other)).body, []);
-      assert.equal((await advance(other, 'Shipped')).status, 404);
+      assert.equal((await advance(other, 'Picked Up')).status, 404);
       assert.equal((await advance(staff, 'Cancelled')).status, 422);
-      assert.equal((await advance(staff, 'Shipped')).status, 409);
+      assert.equal((await advance(staff, 'Picked Up')).status, 404);
       assert.equal((await setStatus(orderId, 'Processing')).status, 200);
       assert.equal((await setStatus(orderId, 'Ready for Delivery')).status, 200);
-      assert.equal((await advance(staff, 'Shipped')).body.status, 'Shipped');
+      assert.deepEqual((await assigned(staff)).body.map((entry) => entry.id), [orderId]);
+      assert.equal((await request('GET', deliveryPath + '/' + orderId, { token: other })).status, 404);
+      assert.equal((await advance(staff, 'Completed')).status, 409);
+      assert.equal((await advance(staff, 'Picked Up')).body.status, 'Picked Up');
+      assert.equal((await advance(staff, 'Out for Delivery')).body.status, 'Out for Delivery');
       assert.equal((await cancel(buyer, orderId)).status, 409);
       const completed = await advance(staff, 'Completed');
       assert.equal(completed.status, 200);
       assert.deepEqual(completed.body.tracking.map((entry) => entry.status),
-        ['Processing', 'Ready for Delivery', 'Shipped', 'Completed']);
+        ['Delivery Assigned', 'Processing', 'Ready for Delivery', 'Picked Up', 'Out for Delivery', 'Completed']);
+      for (const [token, path] of [[buyer, '/orders/'], [admin, '/admin/orders/']]) {
+        const details = await request<DeliveryOrder>('GET', api + path + orderId, { token });
+        assert.deepEqual(details.body.tracking, completed.body.tracking);
+      }
       assert.equal((await assign(admin, second.body.id)).status, 409);
       const disabled = await request('PATCH', staffPath + '/' + first.body.id,
         { token: admin, body: { active: false } });
@@ -2256,6 +2227,24 @@ assert.deepEqual(cancelledStatus.rows[0], {
       assert.equal(details.body.myReview, 'Clear sound.');
       assert.equal(details.body.reviews[0].body, 'Clear sound.');
       assert.equal(details.body.soldToday, 6);
+    });
+
+    await t.test('database allocates order numbers independently under concurrent inserts', async () => {
+      const { rows: users } = await db.query<{ id: number }>(
+        `INSERT INTO users (name, email, password_hash, role)
+         VALUES ('Numbering A', 'numbering-a@example.test', 'fixture', 'customer'),
+           ('Numbering B', 'numbering-b@example.test', 'fixture', 'customer') RETURNING id`,
+      );
+      const place = (userId: number) => db.query<{ order_number: number }>(
+        `INSERT INTO orders (user_id, total, delivery_address, payment_method)
+         VALUES ($1, 10, 'Numbering fixture', 'Cash on Delivery') RETURNING order_number`, [userId],
+      );
+      const confirmations = await Promise.all([place(users[0].id), place(users[0].id), place(users[1].id)]);
+      assert.deepEqual(confirmations.slice(0, 2).map((result) => result.rows[0].order_number).sort(), [1, 2]);
+      assert.equal(confirmations[2].rows[0].order_number, 1);
+      await assert.rejects(
+        db.query('UPDATE orders SET total = 999 WHERE user_id = $1', [users[0].id]), { code: '23514' },
+      );
     });
 
     await t.test(

@@ -22,6 +22,7 @@ const host =
 const safepay = new Safepay(secretKey, {
   authType: 'secret',
   host,
+  timeout: 8000,
 });
 
 interface CheckoutInput {
@@ -75,6 +76,14 @@ export async function createSafepayCheckout(input: CheckoutInput) {
     trackerToken,
     checkoutUrl,
   };
+}
+
+export async function refundSafepayPayment(tracker: string, amount: number) {
+  const response = await safepay.order.cancel.refund(tracker, {
+    currency: 'PKR',
+    amount,
+  });
+  return response?.data?.tracker?.token === tracker && response.data.tracker.state === 'TRACKER_REFUNDED';
 }
 
 export async function fetchSafepayPayment(trackerToken: string) {

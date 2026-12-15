@@ -58,8 +58,10 @@ async function readCart(client: Pool | PoolClient, userId: number) {
        p.title,
        p.subtitle,
        pv.price,
-       p.image,
-       pv.stock,
+       COALESCE((
+         SELECT image_url FROM variant_images WHERE variant_id = pv.id ORDER BY sort_order LIMIT 1
+       ), CASE WHEN pv.name IS NULL THEN p.image END) AS image,
+       CASE WHEN pv.is_active THEN pv.stock ELSE 0 END AS stock,
        pv.id AS "variantId",
        COALESCE((
          SELECT json_object_agg(
@@ -72,7 +74,9 @@ async function readCart(client: Pool | PoolClient, userId: number) {
          LEFT JOIN attribute_options ao
            ON ao.id = vav.option_id
          WHERE vav.variant_id = pv.id
-       ), '{}'::json) AS "variantAttributes",
+       ), '{}'::json)::jsonb ||
+         CASE WHEN pv.name IS NULL THEN '{}'::jsonb ELSE jsonb_build_object('Option', pv.name) END
+         AS "variantAttributes",
        COALESCE(c.selected_attributes, '{}'::jsonb)
          AS "selectedAttributes",
        c.quantity

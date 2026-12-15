@@ -1,6 +1,7 @@
 
 import assert from 'node:assert/strict';
 import {
+  createHash,
   createHmac,
   randomBytes,
   randomUUID,
@@ -8,6 +9,7 @@ import {
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
 import { Client } from 'pg';
+import { v2 as cloudinary } from 'cloudinary';
 import { closeDatabase, database } from '../src/config/db';
 import { tokenHash } from '../src/middleware/auth.middleware';
 import { createAccount, type User } from '../src/utils/accounts';
@@ -143,6 +145,17 @@ test(
     });
 
     const db = database();
+    const approval = (url: string, title: string, description: string, name: string | null = null) =>
+      db.query(
+        'INSERT INTO catalog_image_verifications (content_hash, context_hash, image_url) VALUES ($1, $2, $3)',
+        [
+          createHash('sha256').update(url).digest('hex'),
+          createHash('sha256').update(JSON.stringify([
+            title.toLowerCase(), description.toLowerCase(), name?.toLowerCase() ?? null,
+          ])).digest('hex'),
+          url,
+        ],
+      );
     const previousSafepayEnv = {
   apiKey: process.env.SAFEPAY_API_KEY,
   webhookSecret: process.env.SAFEPAY_WEBHOOK_SECRET,
@@ -152,6 +165,7 @@ process.env.SAFEPAY_API_KEY = 'test-safepay-api-key';
 process.env.SAFEPAY_WEBHOOK_SECRET = 'test-safepay-webhook-secret';
 
     await db.query(readFileSync('test/schema.sql', 'utf8'));
+    await db.query(readFileSync('migrations/001_catalog.sql', 'utf8'));
 
     const { default: app } = await import('../src/app.js');
     const { close, request } = await startHttp(app);
@@ -460,7 +474,7 @@ const sendSafepayWebhook = (
           title: 'Headphones',
           subtitle: '20% Better Audio',
           price: '0.10',
-          image: 'images/headphone.png',
+          image: null,
           stock: 5,
         };
 
@@ -580,6 +594,7 @@ const sendSafepayWebhook = (
 
         assert.deepEqual(patch.body, product);
 
+        await approval('https://example.test/mouse.png', 'Mouse', 'Wireless');
         secondProduct = (
           await request<Product>(
             'PATCH',
@@ -608,7 +623,9 @@ const sendSafepayWebhook = (
               token: buyer,
             })
           ).body,
-          [product, secondProduct],
+          [product, secondProduct].map((item) => ({
+            ...item, categoryId: null, rating: null, reviewCount: 0, soldToday: 0,
+          })),
         );
 
         for (const search of [
@@ -626,7 +643,7 @@ const sendSafepayWebhook = (
                 },
               )
             ).body,
-            [product],
+            [{ ...product, categoryId: null, rating: null, reviewCount: 0, soldToday: 0 }],
           );
         }
 
@@ -1860,6 +1877,197 @@ assert.deepEqual(cancelledStatus.rows[0], {
 });
       },
     );
+    await t.test('category validation, verified galleries, and independent option stock', async (t) => {
+      buyer = (await login(credentials.email)).body.token;
+      const categoryPath = api + '/admin/categories';
+      assert.equal((await request('POST', categoryPath, { token: buyer, body: { name: 'Video' } })).status, 403);
+      assert.equal((await request('POST', categoryPath, { token: admin, body: { name: '   ' } })).status, 422);
+      const category = await request<{ id: string }>('POST', categoryPath, {
+        token: admin, body: { name: ' Video ' },
+      });
+      assert.equal(category.status, 201);
+      assert.equal((await request('POST', categoryPath, { token: admin, body: { name: 'Video' } })).status, 409);
+      const categories = await request<Array<{ id: string; name: string }>>('GET', api + '/categories', { token: buyer });
+      assert(categories.body.some((item) => item.id === category.body.id && item.name === 'Video'));
+
+      const title = 'Studio Headphones';
+      const subtitle = 'Studio monitoring headphones';
+      const black = 'https://example.test/black-front.png';
+      const blackSide = 'https://example.test/black-side.png';
+      const white = 'https://example.test/white.png';
+      const settings = {
+        GEMINI_API_KEY: 'test-key',
+        CLOUDINARY_CLOUD_NAME: 'test-cloud',
+        CLOUDINARY_API_KEY: 'test-key',
+        CLOUDINARY_API_SECRET: 'test-secret',
+      };
+      const previous = Object.keys(settings).map((name) => [name, process.env[name]] as const);
+      Object.assign(process.env, settings);
+      t.after(() => {
+        for (const [name, value] of previous) {
+          if (value === undefined) delete process.env[name];
+          else process.env[name] = value;
+        }
+      });
+      const buffer = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+/pFEAAAAASUVORK5CYII=', 'base64');
+      const imageBase64 = buffer.toString('base64');
+      const realFetch = globalThis.fetch;
+      let calls = 0;
+      let variantMatch: boolean | null = false;
+      let timeout = false;
+      t.mock.method(globalThis, 'fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(input instanceof Request ? input.url : String(input));
+        if (url.hostname === '127.0.0.1') return realFetch(input, init);
+        assert.equal(url.hostname, 'generativelanguage.googleapis.com');
+        calls++;
+        const raw = input instanceof Request ? await input.clone().text() : String(init?.body);
+        assert(raw.includes(title));
+        assert(raw.includes('Black'));
+        assert(raw.includes(imageBase64.replace(/=/g, '')));
+        if (timeout) throw new DOMException('Timed out', 'TimeoutError');
+        return Response.json({
+          candidates: [{ content: { parts: [{ text: JSON.stringify({
+            nameMatch: true, descriptionMatch: true, variantMatch,
+            status: variantMatch === true ? 'match' : variantMatch === false ? 'mismatch' : 'uncertain',
+            confidence: 96, detectedObject: 'Headphones', explanation: 'Studied the headphones.',
+          }) }] } }],
+        });
+      });
+      const cloud = t.mock.method(cloudinary.uploader, 'upload', async (data: string) => {
+        assert.equal(data, 'data:image/png;base64,' + imageBase64);
+        return { secure_url: black };
+      });
+      const verify = (token: string, data = imageBase64) =>
+        request<{ status?: string; url?: string; code?: string }>('POST', api + '/admin/products/verify-image', {
+          token, body: { title, description: subtitle, variantName: 'Black', imageBase64: data, mimeType: 'image/png' },
+        });
+      assert.equal((await verify(buyer)).status, 403);
+      assert.equal((await verify(admin, 'bm90LWltYWdl')).body.code, 'INVALID_IMAGE_TYPE');
+      assert.equal(calls, 0);
+      assert.equal((await verify(admin)).body.status, 'mismatch');
+      variantMatch = null;
+      assert.equal((await verify(admin)).body.status, 'uncertain');
+      assert.equal(cloud.mock.callCount(), 0);
+      timeout = true;
+      const unavailable = await verify(admin);
+      assert.equal(unavailable.body.code, 'AI_VERIFICATION_FAILED');
+      assert.equal(unavailable.status, 504);
+      timeout = false;
+      variantMatch = true;
+      assert.equal((await verify(admin)).body.url, black);
+      assert.equal((await verify(admin)).body.url, black);
+      assert.equal(calls, 4);
+      assert.equal(cloud.mock.callCount(), 1);
+
+      await approval(blackSide, title, subtitle, 'Black');
+      await approval(white, title, subtitle, 'White');
+      const payload = {
+        title, subtitle, price: 20, priceMode: 'perVariant', categoryId: category.body.id,
+        variants: [
+          { name: 'Black', sku: 'STUDIO-B', price: 20, stock: 4, isDefault: true, images: [black, blackSide] },
+          { name: 'White', sku: 'STUDIO-W', price: 24, stock: 8, isDefault: false, images: [white] },
+        ],
+      };
+      const create = (body: object) => request<Product>('POST', api + '/admin/products', { token: admin, body });
+      assert.equal((await create({ ...payload, images: [black] })).status, 422);
+      assert.equal((await create({ ...payload, variants: [
+        { ...payload.variants[0], images: [white] }, payload.variants[1],
+      ] })).status, 422);
+      const created = await create(payload);
+      assert.equal(created.status, 201);
+      assert.equal(created.body.stock, 12);
+      const productId = created.body.id;
+
+      const details = () => request<{ variants: Array<{
+        id: number; name: string; price: string; stock: number; images: Array<{ url: string }>;
+      }> }>('GET', api + '/products/' + productId, { token: buyer });
+      const before = (await details()).body.variants;
+      assert.equal(before[0].name, 'Black');
+      assert.deepEqual(before[0].images.map((image) => image.url), [black, blackSide]);
+      assert.deepEqual(before[1].images.map((image) => image.url), [white]);
+
+      const patch = (body: object) =>
+        request<Product>('PATCH', api + '/admin/products/' + productId, { token: admin, body });
+      assert.equal((await patch({ title: 'Other headphones' })).status, 422);
+      assert.equal((await patch({ variants: [{ id: before[0].id, name: 'Blue' }] })).status, 422);
+      assert.equal((await patch({ variants: [{ id: before[0].id, images: [white] }] })).status, 422);
+      assert.equal((await patch({ variants: [{ id: before[0].id, stock: 7, expectedStock: 3 }] })).status, 409);
+      const updated = await patch({ variants: [{ id: before[0].id, images: [blackSide], stock: 5, expectedStock: 4 }] });
+      assert.equal(updated.status, 200);
+      assert.equal(updated.body.stock, 13);
+      const after = (await details()).body.variants;
+      assert.deepEqual(after[0].images.map((image) => image.url), [blackSide]);
+      assert.deepEqual(after[1], before[1]);
+
+      const filtered = api + '/products?categoryId=' + category.body.id;
+      assert.equal((await request('GET', api + '/products?categoryId=bad', { token: buyer })).status, 400);
+      const results = await request<Product[]>('GET', filtered + '&search=studio', { token: buyer });
+      assert.deepEqual(results.body.map((item) => item.id), [productId]);
+      assert.deepEqual((await request('GET', filtered + '&search=mouse', { token: buyer })).body, []);
+
+      assert.equal((await request('DELETE', api + '/cart', { token: buyer })).status, 200);
+      const addVariant = (quantity: number) => request<Cart>('POST', api + '/cart/items', {
+        token: buyer, body: { variantId: before[1].id, quantity },
+      });
+      assert.equal((await addVariant(9)).status, 409);
+      const cart = await addVariant(2);
+      assert.equal(cart.status, 200);
+      assert.equal(String(cart.body.items[0].variantId), String(before[1].id));
+      assert.equal(cart.body.items[0].product.image, white);
+      const order = await buy(buyer);
+      assert.equal(order.status, 201);
+      const saved = await db.query(
+        'SELECT variant_id, variant_snapshot FROM order_items WHERE order_id = $1',
+        [order.body.id],
+      );
+      assert.equal(String(saved.rows[0].variant_id), String(before[1].id));
+      assert.deepEqual(saved.rows[0].variant_snapshot, [{ name: 'Option', value: 'White' }]);
+      assert.equal((await details()).body.variants[1].stock, 6);
+
+      const review = (token: string | undefined, rating: number) =>
+        request('PUT', api + '/products/' + productId + '/review', { token, body: { rating } });
+      type Metrics = Product & { rating: number | null; reviewCount: number; soldToday: number };
+      const metrics = async () => (await request<Metrics[]>('GET', filtered, { token: buyer })).body[0];
+      assert.equal((await review(undefined, 5)).status, 401);
+      assert.equal((await review(admin, 5)).status, 403);
+      assert.equal((await review(buyer, 0)).status, 422);
+      assert.equal((await review(buyer, 5)).status, 403);
+      assert.equal((await metrics()).rating, null);
+      assert.equal((await metrics()).soldToday, 0);
+      assert.equal((await setStatus(order.body.id, 'Processing')).status, 200);
+      assert.equal((await setStatus(order.body.id, 'Completed')).status, 200);
+      assert.equal((await review(buyer, 5)).status, 200);
+
+      // Orders on either side of the store's midnight and across payment states.
+      const placed = await db.query(
+        `WITH fixtures (method, status, payment, offset_seconds, units) AS (VALUES
+           ('Credit Card', 'Pending', 'Paid', 0, 3),
+           ('Credit Card', 'Pending', 'Paid', -1, 20),
+           ('Credit Card', 'Cancelled', 'Paid', 0, 30),
+           ('Credit Card', 'Pending', 'Failed', 0, 40),
+           ('Credit Card', 'Pending', 'Pending', 0, 50),
+           ('Cash on Delivery', 'Completed', 'Pending', 86400, 60)
+         ), inserted AS (
+           INSERT INTO orders
+             (user_id, total, status, delivery_address, payment_method, payment_status, created_at)
+           SELECT $1, units, status, 'Fixture', method, payment,
+             (date_trunc('day', now() AT TIME ZONE 'Asia/Karachi')
+              + offset_seconds * interval '1 second') AT TIME ZONE 'Asia/Karachi'
+           FROM fixtures RETURNING id, total
+         )
+         INSERT INTO order_items (order_id, product_id, variant_id, name, quantity, unit_price)
+         SELECT id, $2, $3, $4, total::integer, 1 FROM inserted`,
+        [customer.id, productId, before[1].id, title],
+      );
+      assert.equal(placed.rowCount, 6);
+      const summary = await metrics();
+      assert.equal(summary.soldToday, 5);
+      assert.equal(summary.rating, 5);
+      assert.equal(summary.reviewCount, 1);
+      assert.equal((await review(buyer, 4)).status, 200);
+      assert.equal((await metrics()).rating, 4);
+      assert.equal((await metrics()).reviewCount, 1);
+    });
     await t.test(
       'repeated failed login requests are throttled',
       async () => {

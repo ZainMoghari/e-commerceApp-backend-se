@@ -139,7 +139,7 @@ async function checkout(
          pv.id AS variant_id,
          p.title,
          pv.price,
-         pv.stock,
+         CASE WHEN pv.is_active THEN pv.stock ELSE 0 END AS stock,
          c.quantity,
          COALESCE((
            SELECT json_agg(
@@ -155,7 +155,10 @@ async function checkout(
            LEFT JOIN attribute_options ao
              ON ao.id = vav.option_id
            WHERE vav.variant_id = pv.id
-         ), '[]'::json) AS variant_snapshot,
+         ), '[]'::json)::jsonb ||
+           CASE WHEN pv.name IS NULL THEN '[]'::jsonb
+             ELSE jsonb_build_array(jsonb_build_object('name', 'Option', 'value', pv.name))
+           END AS variant_snapshot,
          COALESCE(c.selected_attributes, '{}'::jsonb)
            AS selected_attributes
        FROM cart_items c
@@ -278,7 +281,7 @@ async function checkout(
        SET stock = (
          SELECT COALESCE(SUM(pv.stock), 0)
          FROM product_variants pv
-         WHERE pv.product_id = p.id
+         WHERE pv.product_id = p.id AND pv.is_active
        )
        WHERE p.id = ANY($1::int[])`,
       [productIds],
@@ -385,7 +388,7 @@ async function restoreStock(
        SET stock = (
          SELECT COALESCE(SUM(pv.stock), 0)
          FROM product_variants pv
-         WHERE pv.product_id = p.id
+         WHERE pv.product_id = p.id AND pv.is_active
        )
        WHERE p.id = ANY($1::int[])`,
       [productIds],

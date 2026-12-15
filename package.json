@@ -13,6 +13,7 @@
     "start": "node dist/server.js",
     "test": "tsx --test test/*.test.ts",
     "admin:create": "tsx src/scripts/create-admin.ts",
+    "db:migrate:catalog": "tsx src/scripts/migrate-catalog.ts",
     "db:inspect": "tsx src/scripts/inspect-db.ts"
   },
   "keywords": [],

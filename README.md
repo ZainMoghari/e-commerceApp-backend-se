@@ -29,8 +29,11 @@ Run `npm.cmd run db:inspect` to list the six tables' columns and constraints in 
 | Table | Expected keys and columns |
 | --- | --- |
 | `users` | Identity PK `id`, unique `email`, `name`, `password_hash`, `role` (customer/admin), `address`, `created_at` |
-| `products` | Identity PK `id`, `title`, `subtitle`, nonnegative `price` (10,2) and `stock`, `image`, `created_at` |
-| `cart_items` | Composite PK `user_id, product_id` with cascading foreign keys, positive `quantity` |
+| `products` | Identity PK `id`, `title`, `subtitle`, default `price` (10,2), aggregate `stock`, `image`, `category_id`, `created_at` |
+| `product_variants` | Product FK, optional name and SKU, price, stock, default and active flags |
+| `variant_images` | Variant FK, image URL, gallery position |
+| `product_reviews` | Product and user FKs, one rating from 1 to 5 per verified buyer per product |
+| `cart_items` | Composite key `user_id, variant_id`, product FK, positive `quantity`, selected attributes |
 | `orders` | Identity PK `id`, `user_id` FK, nonnegative `total` (12,2), `status`, `delivery_address`, `payment_method`, `created_at` |
 | `order_items` | Identity PK `id`, cascading `order_id` FK, nullable `product_id` with ON DELETE SET NULL, saved `name`, positive `quantity`, nonnegative `unit_price` (10,2) |
 | `sessions` | Identity PK `id`, cascading `user_id` FK, unique `token_hash`, `created_at`, `expires_at` |
@@ -55,9 +58,29 @@ For a compiled local run, use `npm.cmd run build` followed by `npm.cmd start`.
 
 Import [the Postman collection](postman/Hyper-Shop.postman_collection.json) and set `serverUrl` and your customer and admin credentials. Register a new customer, then use the separate customer and admin login requests to populate bearer tokens. Creating a product and checking out populate `productId` and `orderId`. The collection's requests change data, so point it at your development environment and follow the flow you want to exercise.
 
-`npm.cmd test` runs the HTTP tests. To also run the PostgreSQL integration cases, create a dedicated local PostgreSQL database named `ecommerce_test` with SSL enabled. Set `TEST_DATABASE_URL` to `postgresql://<user>:<password>@127.0.0.1:<port>/ecommerce_test` (percent-encode special characters) and set `TEST_DB_SSL_CA_PATH` or `TEST_DB_SSL_CA_BASE64`. Run `npm.cmd test` again. The suite creates a unique schema, uses [test/schema.sql](test/schema.sql) to populate it, and drops only that schema after the run.
+`npm.cmd test` runs the HTTP and service tests. To include the PostgreSQL integration cases, create a dedicated local PostgreSQL database named `ecommerce_test` and set `TEST_DATABASE_URL` to `postgresql://<user>:<password>@127.0.0.1:<port>/ecommerce_test`. Percent-encode special characters in the URL. The suite loads [test/schema.sql](test/schema.sql) and the catalog migration into a unique schema, then drops that schema after the run. External image providers are stubbed in the integration tests.
 
-For a live Flutter service smoke test, independently load `test/schema.sql` into the public schema of an empty local `ecommerce_test` database. Point the backend's `DB_*` variables to this test database, create a test admin, and start the backend. In the Flutter terminal, set `FLUTTER_TEST_API_URL` to the local `/api` URL and set `FLUTTER_TEST_ADMIN_EMAIL` and `FLUTTER_TEST_ADMIN_PASSWORD` to the test admin credentials. Run `flutter test test/api_live_test.dart`. This creates a customer and exercises the Flutter services over HTTP against the isolated backend.
+## Catalog migration
+
+Before deploying the updated backend, point the `DB_*` variables at the target store database and run `npm.cmd run db:migrate:catalog` from this directory. [001_catalog.sql](migrations/001_catalog.sql) runs in a transaction. It adds variant names and galleries, verified image records, product ratings, and catalog indexes. It creates an unnamed default variant with the same price and stock for any older product that has no variants. Existing product, variant, cart, and order IDs are retained.
+
+## Catalog API
+
+All paths are relative to `/api` and require a bearer token.
+
+| Method and path | Contract |
+| --- | --- |
+| `GET /products` | Optional `search` and `categoryId` filters combine. Returns `categoryId`, nullable `rating`, `reviewCount`, and `soldToday` with existing product fields. |
+| `GET /products/:id` | Returns main images, named variants and their ordered galleries, plus `rating`, `reviewCount`, `myRating`, and `canReview`. |
+| `PUT /products/:id/review` | Customers with a completed purchase can create or replace a rating with `{"rating": 4}`. Returns the saved rating. |
+| `POST /admin/products/verify-image` | Accepts `imageBase64`, `mimeType`, `title`, `description`, and optional `variantName`. Supports JPEG, PNG, and WebP up to 3 MB before encoding. A match includes a Cloudinary `url`. Mismatch and uncertain results include the decision and explanation. |
+| `POST /admin/products` | Accepts an ordered product gallery of up to 20 verified URLs and up to 8 verified URLs per named variant. The first image is the cover. |
+| `PATCH /admin/products/:id` | Accepts ordered gallery replacements and partial edits to existing options using `variants: [{id, name, sku, price, stock, expectedStock, images}]`. Fields other than `id` are optional. Omitting an option or field preserves its data. A stale `expectedStock` returns `409 STOCK_CHANGED`. |
+| `GET /cart` and cart mutations | Existing `variantId` selection flows include the selected option name and cover image. Checkout records the chosen variant ID and option name in the order snapshot. |
+
+The backend sends the product and option context to Gemini and requires all applicable checks to pass with a confidence score of at least 85. An approved upload goes directly from the server to Cloudinary. Product writes validate the returned URL against the recorded verification context. Identical bytes in the same context reuse a stored approval. Gemini's decision is a catalog consistency check. It cannot establish authenticity. The previous Cloudinary upload-signature route has been retired.
+
+Ratings are the average of verified buyers' individual integer ratings, rounded to one decimal place. Products without ratings return `rating: null` and `reviewCount: 0`. `soldToday` sums line-item quantities for orders placed during the current `Asia/Karachi` calendar day. It includes paid card orders and completed Cash on Delivery orders, and excludes cancelled, failed, and other pending orders. The catalog exposes product totals only.
 
 ## Connect Flutter
 
@@ -79,9 +102,9 @@ Each customer has an independent cart. Cart totals use current product prices. S
 
 Customers can cancel their own Pending orders. Administrators can move Pending orders to Processing, complete Processing orders, and cancel Pending or Processing orders. Cancellation restores stock for still-existing products once. Identical admin status updates return the current order. Order history retains the saved product name, price and delivery address.
 
-## Deploy later on Vercel
+## Deploy on Vercel
 
-Import the backend as a Vercel Express project and select Node.js 24.x. The framework detects the default export from `src/app.ts`. The local listener is in `src/server.ts`. Configure the `DB_*` credentials, `DB_SSL_CA_BASE64`, `SESSION_TTL_HOURS` and the permitted `CORS_ORIGINS` in the Vercel environment. Generate the cloud variable from the CA file.
+The Vercel Express project detects the default export from `src/app.ts`. The local listener is in `src/server.ts`. Check the production variables with `vercel env ls production` before pushing the linked production branch. The catalog requires `DB_*`, `DB_SSL_CA_BASE64` (or a deployed CA file), `GEMINI_API_KEY`, and the three `CLOUDINARY_*` credentials. Preserve the existing Safepay, session and CORS configuration. Apply the catalog migration before the Git push. Generate the CA variable from the PEM file.
 
 ```powershell
 $aivenCaBase64 = [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path .\ca.pem)))

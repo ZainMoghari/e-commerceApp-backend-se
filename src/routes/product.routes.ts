@@ -1,11 +1,13 @@
 
 import { Router } from 'express';
-import { v2 as cloudinary } from 'cloudinary';
+import { rateLimit } from 'express-rate-limit';
+import type { PoolClient } from 'pg';
 
 import { database, transaction } from '../config/db';
 import { authenticate, authorize } from '../middleware/auth.middleware';
-import { ApiError } from '../middleware/error.middleware';
-import { verifyProductImage } from '../services/gemini.service';
+import { ApiError, errorCode } from '../middleware/error.middleware';
+import { assertVerifiedImages, parseImageUrls, verifyAndUploadImage } from '../services/catalog-images.service';
+import { reviewEligibility, reviewSummary, salesToday, syncProductInventory } from '../utils/catalog';
 import {
   bodyObject,
   id,
@@ -36,7 +38,20 @@ type VariantInput = {
   stock: number;
   isDefault: boolean;
   attributes: Record<string, unknown>;
+  name: string | null;
+  images: string[];
 };
+
+async function saveProduct<T>(work: (client: PoolClient) => Promise<T>) {
+  try {
+    return await transaction(work);
+  } catch (error) {
+    if (errorCode(error) === '23505') {
+      throw new ApiError(409, 'That option name or SKU is already in use.', 'OPTION_CONFLICT');
+    }
+    throw error;
+  }
+}
 
 function optionalBoolean(value: unknown, fallback: boolean): boolean {
   if (value === undefined) return fallback;
@@ -150,6 +165,7 @@ function parseVariants(
   }
 
   let defaultCount = 0;
+  const names = new Set<string>();
 
   const variants = value.map((item) => {
     const variant = bodyObject(item);
@@ -167,7 +183,25 @@ function parseVariants(
         ? {}
         : bodyObject(variant.attributes);
 
+    const name = variant.name == null ? null : requiredText(variant.name, 'an option name', 100);
+    const images = variant.images === undefined ? [] : parseImageUrls(variant.images, 8);
+    if (name && (!sku || variant.stock === undefined || !images.length)) {
+      throw new ApiError(400, 'Every named option needs a SKU, stock quantity and at least one image.', 'OPTION_FIELDS_REQUIRED');
+    }
+    if (!name && images.length) {
+      throw new ApiError(400, 'Enter an option name for variant image verification.', 'OPTION_NAME_REQUIRED');
+    }
+    if (name) {
+      const key = name.toLowerCase();
+      if (names.has(key)) {
+        throw new ApiError(400, 'Option names must be unique.', 'DUPLICATE_OPTION_NAME');
+      }
+      names.add(key);
+    }
+
     return {
+      name,
+      images,
       sku,
       price:
         variant.price === undefined
@@ -367,11 +401,15 @@ async function insertVariantValues(
   }
 }
 
-async function readProduct(productId: number) {
+async function readProduct(productId: number, userId: number, customer: boolean) {
   const { rows: [product] } = await database().query(
     `SELECT
        ${productFields},
        p.category_id AS "categoryId",
+       reviews.rating,
+       COALESCE(reviews.count, 0) AS "reviewCount",
+       (SELECT rating FROM product_reviews WHERE product_id = p.id AND user_id = $2) AS "myRating",
+       ($3::boolean AND ${reviewEligibility('p.id', '$2')}) AS "canReview",
        COALESCE((
          SELECT json_agg(
            json_build_object(
@@ -410,6 +448,13 @@ async function readProduct(productId: number) {
            json_build_object(
              'id', pv.id,
              'sku', pv.sku,
+             'name', pv.name,
+             'images', COALESCE((
+               SELECT json_agg(json_build_object(
+                 'url', vi.image_url, 'isPrimary', vi.sort_order = 0
+               ) ORDER BY vi.sort_order)
+               FROM variant_images vi WHERE vi.variant_id = pv.id
+             ), '[]'::json),
              'price', to_char(pv.price, 'FM999999999990.00'),
              'stock', pv.stock,
              'isDefault', pv.is_default,
@@ -430,90 +475,35 @@ async function readProduct(productId: number) {
          WHERE pv.product_id = p.id
        ), '[]'::json) AS variants
      FROM products p
+     LEFT JOIN (${reviewSummary}) reviews ON reviews.product_id = p.id
      WHERE p.id = $1`,
-    [productId],
+    [productId, userId, customer],
   );
 
   return product;
 }
 
-// Verify a product image with Gemini before uploading it to Cloudinary.
+// Upload the exact bytes Gemini approved.
 productRoutes.post(
   '/admin/products/verify-image',
   authenticate,
   admin,
+  rateLimit({
+    windowMs: 60_000,
+    limit: 60,
+    keyGenerator: (_req, res) => String(res.locals.session.user.id),
+    standardHeaders: 'draft-8',
+    legacyHeaders: false,
+    message: { message: 'Too many image requests. Try again shortly.', code: 'IMAGE_RATE_LIMIT' },
+  }),
   async (req, res) => {
     const body = bodyObject(req.body);
-
-    if (typeof body.imageBase64 !== 'string') {
-      throw new ApiError(
-        400,
-        'A product image is required.',
-        'INVALID_IMAGE',
-      );
-    }
-
-    if (typeof body.mimeType !== 'string') {
-      throw new ApiError(
-        400,
-        'An image MIME type is required.',
-        'INVALID_IMAGE_TYPE',
-      );
-    }
-
-    const title = requiredText(body.title, 'a product name', 150);
-    const description = requiredText(body.description, 'a description', 5000);
-
-    const result = await verifyProductImage(
-      body.imageBase64,
-      body.mimeType,
-      title,
-      description,
-    );
-
-    res.json(result);
-  },
-);
-
-// Secure Cloudinary upload signature.
-productRoutes.post(
-  '/admin/products/upload-signature',
-  authenticate,
-  admin,
-  (req, res) => {
-    const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
-    const apiKey = process.env.CLOUDINARY_API_KEY;
-    const apiSecret = process.env.CLOUDINARY_API_SECRET;
-
-    if (!cloudName || !apiKey || !apiSecret) {
-      throw new ApiError(
-        500,
-        'Cloudinary is not configured.',
-        'CLOUDINARY_NOT_CONFIGURED',
-      );
-    }
-
-    const timestamp = Math.floor(Date.now() / 1000);
-    const folder = 'products';
-    const uploadPreset = 'ecommerce_products';
-
-    const signature = cloudinary.utils.api_sign_request(
-      {
-        timestamp,
-        folder,
-        upload_preset: uploadPreset,
-      },
-      apiSecret,
-    );
-
-    res.json({
-      cloudName,
-      apiKey,
-      timestamp,
-      folder,
-      uploadPreset,
-      signature,
-    });
+    const context = {
+      title: requiredText(body.title, 'a product name', 150),
+      description: requiredText(body.description, 'a description', 5000),
+      variantName: body.variantName == null ? null : requiredText(body.variantName, 'an option name', 100),
+    };
+    res.json(await verifyAndUploadImage(body.imageBase64, body.mimeType, context));
   },
 );
 
@@ -572,13 +562,21 @@ productRoutes.get('/products', authenticate, async (req, res) => {
     );
   }
 
+  const categoryId = req.query.categoryId === undefined ? null : id(req.query.categoryId);
+
   const { rows } = await database().query(
-    `SELECT ${productFields}
-     FROM products
-     WHERE $1 = '' OR strpos(lower(title), lower($1)) > 0
-       OR strpos(lower(subtitle), lower($1)) > 0
-     ORDER BY id`,
-    [search.trim()],
+    `SELECT p.id, p.title, p.subtitle, p.price, p.image, COALESCE(p.stock, 0) AS stock,
+            p.category_id AS "categoryId", reviews.rating,
+            COALESCE(reviews.count, 0) AS "reviewCount",
+            COALESCE(sales.units, 0) AS "soldToday"
+     FROM products p
+     LEFT JOIN (${reviewSummary}) reviews ON reviews.product_id = p.id
+     LEFT JOIN (${salesToday}) sales ON sales.product_id = p.id
+     WHERE ($2::bigint IS NULL OR p.category_id = $2)
+       AND ($1 = '' OR strpos(lower(p.title), lower($1)) > 0
+         OR strpos(lower(p.subtitle), lower($1)) > 0)
+     ORDER BY p.id`,
+    [search.trim(), categoryId],
   );
 
   res.json(rows);
@@ -586,7 +584,8 @@ productRoutes.get('/products', authenticate, async (req, res) => {
 
 // Product details: return images, attributes and variants.
 productRoutes.get('/products/:id', authenticate, async (req, res) => {
-  const product = await readProduct(id(req.params.id));
+  const user = res.locals.session.user;
+  const product = await readProduct(id(req.params.id), user.id, user.role === 'customer');
 
   if (!product) {
     throw new ApiError(
@@ -598,6 +597,34 @@ productRoutes.get('/products/:id', authenticate, async (req, res) => {
 
   res.json(product);
 });
+
+productRoutes.put('/products/:id/review', authenticate, authorize('customer'), async (req, res) => {
+  const productId = id(req.params.id);
+  const userId = res.locals.session.user.id;
+  const rating = integer(bodyObject(req.body).rating, 'rating', 1, 5);
+
+  const result = await database().query(
+    `INSERT INTO product_reviews (product_id, user_id, rating)
+     SELECT $1, $2, $3 WHERE ${reviewEligibility('$1', '$2')}
+     ON CONFLICT (product_id, user_id) DO UPDATE
+       SET rating = EXCLUDED.rating, updated_at = now()
+     RETURNING rating`,
+    [productId, userId, rating],
+  );
+  if (!result.rowCount) {
+    throw new ApiError(403, 'You can rate this product after your order is completed.', 'PURCHASE_REQUIRED');
+  }
+  res.json(result.rows[0]);
+});
+
+async function saveVariantImages(client: PoolClient, variantId: string, images: string[]) {
+  for (const [index, image] of images.entries()) {
+    await client.query(
+      'INSERT INTO variant_images (variant_id, image_url, sort_order) VALUES ($1, $2, $3)',
+      [variantId, image, index],
+    );
+  }
+}
 
 // Create product and all its configurations atomically.
 productRoutes.post(
@@ -621,20 +648,9 @@ productRoutes.post(
         ? null
         : productImage(body.image);
 
-    const images =
-      body.images === undefined
-        ? (legacyImage ? [legacyImage] : [])
-        : (() => {
-            if (!Array.isArray(body.images) || body.images.length > 20) {
-              throw new ApiError(
-                400,
-                'A product can have up to 20 images.',
-                'INVALID_IMAGES',
-              );
-            }
-
-            return body.images.map((image) => productImage(image));
-          })();
+    const images = body.images === undefined
+      ? legacyImage ? [legacyImage] : []
+      : parseImageUrls(body.images, 20);
 
     const attributes = parseAttributes(body.attributes);
     const priceMode = body.priceMode ?? 'shared';
@@ -666,8 +682,11 @@ productRoutes.post(
       }
     }
 
-    // Keep the exact ID returned by the transaction.
-    const productId = await transaction(async (client) => {
+    const productId = await saveProduct(async (client) => {
+      await assertVerifiedImages(client, images, { title, description: subtitle, variantName: null });
+      for (const variant of variants) {
+        await assertVerifiedImages(client, variant.images, { title, description: subtitle, variantName: variant.name });
+      }
       if (categoryId !== null) {
         const category = await client.query(
           'SELECT id FROM categories WHERE id = $1',
@@ -683,12 +702,9 @@ productRoutes.post(
         }
       }
 
-      const initialStock =
-        variants.length > 0
-          ? variants.reduce((total, variant) => total + variant.stock, 0)
-          : body.stock === undefined
-            ? 0
-            : integer(body.stock, 'stock', 0);
+      const initialStock = variants.length || body.stock === undefined
+        ? 0
+        : integer(body.stock, 'stock', 0);
 
       const { rows: [createdProduct] } = await client.query(
         `INSERT INTO products
@@ -735,6 +751,8 @@ productRoutes.post(
           ? variants
           : [
               {
+                name: null,
+                images: [],
                 sku: null,
                 price: basePrice,
                 stock:
@@ -750,8 +768,8 @@ productRoutes.post(
       for (const variant of finalVariants) {
         const { rows: [createdVariant] } = await client.query(
           `INSERT INTO product_variants
-           (product_id, sku, price, stock, is_default, is_active, created_at)
-           VALUES ($1, $2, $3, $4, $5, true, now())
+           (product_id, sku, price, stock, is_default, is_active, name, created_at)
+           VALUES ($1, $2, $3, $4, $5, true, $6, now())
            RETURNING id`,
           [
             createdProductId,
@@ -759,9 +777,11 @@ productRoutes.post(
             variant.price,
             variant.stock,
             variant.isDefault,
+            variant.name,
           ],
         );
 
+        await saveVariantImages(client, createdVariant.id, variant.images);
         await insertVariantValues(
           client,
           createdProductId,
@@ -771,22 +791,7 @@ productRoutes.post(
         );
       }
 
-      const defaultVariant = finalVariants.find(
-        (variant) => variant.isDefault,
-      )!;
-
-      // Keep the legacy product price and stock synchronized.
-      await client.query(
-        `UPDATE products
-         SET price = $2,
-             stock = (
-               SELECT COALESCE(SUM(stock), 0)
-               FROM product_variants
-               WHERE product_id = $1
-             )
-         WHERE id = $1`,
-        [createdProductId, defaultVariant.price],
-      );
+      await syncProductInventory(client, createdProductId);
 
       return createdProductId;
     });
@@ -803,7 +808,80 @@ productRoutes.post(
   },
 );
 
-// Update product fields while retaining old API response.
+type StoredVariant = {
+  id: string;
+  name: string | null;
+  sku: string | null;
+  stock: number;
+  is_default: boolean;
+  images: string[];
+};
+
+function sameLabel(first: string | null, second: string | null) {
+  const normalize = (value: string | null) => value?.trim().replace(/\s+/g, ' ').toLowerCase();
+  return normalize(first) === normalize(second);
+}
+
+async function updateVariants(
+  client: PoolClient,
+  productId: number,
+  stored: StoredVariant[],
+  changes: Record<string, unknown>[],
+  title: string,
+  subtitle: string,
+  titleUnchanged: boolean,
+) {
+  const byId = new Map<string, Record<string, unknown>>();
+  for (const change of changes) {
+    const variantId = String(id(change.id));
+    if (!stored.some((variant) => variant.id === variantId) || byId.has(variantId)) {
+      throw new ApiError(400, 'Use each existing option ID at most once.', 'INVALID_VARIANT');
+    }
+    byId.set(variantId, change);
+  }
+
+  for (const current of stored) {
+    const change = byId.get(current.id);
+    if (!change && titleUnchanged) continue;
+    const label = change?.name === undefined ? current.name : requiredText(change.name, 'an option name', 100);
+    const sku = change?.sku === undefined ? current.sku : requiredText(change.sku, 'a SKU', 100);
+    const images = change?.images === undefined ? current.images : parseImageUrls(change.images, 8);
+
+    if (label && (!sku || !images.length)) {
+      throw new ApiError(400, 'Every named option needs a SKU and at least one image.', 'OPTION_FIELDS_REQUIRED');
+    }
+    if (!label && images.length) {
+      throw new ApiError(400, 'Enter an option name for variant image verification.', 'OPTION_NAME_REQUIRED');
+    }
+
+    await assertVerifiedImages(
+      client, images, { title, description: subtitle, variantName: label },
+      titleUnchanged && sameLabel(current.name, label) ? current.images : [],
+    );
+    if (!change) continue;
+    if (change.stock !== undefined && change.expectedStock !== undefined &&
+        integer(change.expectedStock, 'original stock', 0) !== current.stock) {
+      throw new ApiError(409, 'Option stock changed. Reopen the product before editing stock.', 'STOCK_CHANGED');
+    }
+
+    await client.query(
+      `UPDATE product_variants
+       SET name = $3, sku = $4, price = COALESCE($5, price), stock = COALESCE($6, stock)
+       WHERE product_id = $1 AND id = $2`,
+      [
+        productId, current.id, label, sku,
+        change.price === undefined ? null : price(change.price),
+        change.stock === undefined ? null : integer(change.stock, 'variant stock', 0),
+      ],
+    );
+    if (change.images !== undefined) {
+      await client.query('DELETE FROM variant_images WHERE variant_id = $1', [current.id]);
+      await saveVariantImages(client, current.id, images);
+    }
+  }
+}
+
+// Update product fields and option edits without replacing variant records.
 productRoutes.patch(
   '/admin/products/:id',
   authenticate,
@@ -811,158 +889,91 @@ productRoutes.patch(
   async (req, res) => {
     const productId = id(req.params.id);
     const body = bodyObject(req.body);
-
-    const hasImage = body.image !== undefined;
     const hasCategory = body.categoryId !== undefined;
-
-    if (
-      body.title === undefined &&
-      body.subtitle === undefined &&
-      body.price === undefined &&
-      body.stock === undefined &&
-      !hasImage &&
-      !hasCategory
-    ) {
-      throw new ApiError(
-        422,
-        'Provide at least one product field to update.',
-        'INVALID_FIELD',
-      );
+    const hasImages = body.images !== undefined || body.image !== undefined;
+    const hasVariants = body.variants !== undefined;
+    if (hasVariants && (!Array.isArray(body.variants) || body.variants.length > 200 ||
+        body.stock !== undefined || body.price !== undefined)) {
+      throw new ApiError(400, 'Use option updates or the default price and stock fields.', 'INVALID_VARIANTS');
     }
+    if (body.title === undefined && body.subtitle === undefined && body.price === undefined &&
+        body.stock === undefined && !hasImages && !hasCategory && !hasVariants) {
+      throw new ApiError(422, 'Provide at least one product field to update.', 'INVALID_FIELD');
+    }
+    const changes = hasVariants ? (body.variants as unknown[]).map(bodyObject) : [];
+    const category = body.categoryId == null ? null : id(body.categoryId);
 
-    await transaction(async (client) => {
-      const existing = await client.query(
-        'SELECT id FROM products WHERE id = $1 FOR UPDATE',
+    await saveProduct(async (client) => {
+      // Checkout and cancellation lock option rows before product rows.
+      const { rows: variants } = await client.query<StoredVariant>(
+        `SELECT pv.id::text, pv.name, pv.sku, pv.stock, pv.is_default, ARRAY(
+           SELECT image_url FROM variant_images WHERE variant_id = pv.id ORDER BY sort_order
+         ) AS images
+         FROM product_variants pv WHERE pv.product_id = $1 ORDER BY pv.id FOR UPDATE OF pv`,
         [productId],
       );
-
-      if (!existing.rowCount) {
-        throw new ApiError(
-          404,
-          'Product not found.',
-          'PRODUCT_NOT_FOUND',
-        );
+      const { rows: [current] } = await client.query<{
+        title: string; subtitle: string; image: string | null; images: string[];
+      }>(
+        `SELECT title, subtitle, image, ARRAY(
+           SELECT image_url FROM product_images WHERE product_id = p.id ORDER BY is_primary DESC, sort_order, id
+         ) AS images
+         FROM products p WHERE p.id = $1 FOR NO KEY UPDATE`,
+        [productId],
+      );
+      if (!current) throw new ApiError(404, 'Product not found.', 'PRODUCT_NOT_FOUND');
+      if (category !== null) {
+        const result = await client.query('SELECT id FROM categories WHERE id = $1', [category]);
+        if (!result.rowCount) throw new ApiError(400, 'Category not found.', 'CATEGORY_NOT_FOUND');
       }
 
-      const categoryId =
-        body.categoryId === null
-          ? null
-          : hasCategory
-            ? id(body.categoryId)
-            : undefined;
+      const title = body.title === undefined ? current.title : requiredText(body.title, 'a product name', 150);
+      const subtitle = body.subtitle === undefined ? current.subtitle : requiredText(body.subtitle, 'a description', 5000);
+      const titleUnchanged = sameLabel(current.title, title);
+      const retained = [...new Set([...(current.image ? [current.image] : []), ...current.images])];
+      const cover = body.image === undefined ? undefined : productImage(body.image);
+      const images = body.images !== undefined ? parseImageUrls(body.images, 20)
+        : cover === undefined ? retained
+        : cover === null ? retained.filter((image) => image !== current.image)
+        : [cover, ...retained.filter((image) => image !== cover)];
 
-      if (categoryId !== undefined && categoryId !== null) {
-        const category = await client.query(
-          'SELECT id FROM categories WHERE id = $1',
-          [categoryId],
-        );
+      await assertVerifiedImages(
+        client, images, { title, description: subtitle, variantName: null },
+        titleUnchanged ? retained : [],
+      );
 
-        if (!category.rowCount) {
-          throw new ApiError(
-            400,
-            'Category not found.',
-            'CATEGORY_NOT_FOUND',
+      const defaultVariant = variants.find((variant) => variant.is_default);
+      if (defaultVariant && (body.price !== undefined || body.stock !== undefined)) {
+        changes.push({
+          id: defaultVariant.id, price: body.price, stock: body.stock, expectedStock: body.expectedStock,
+        });
+      }
+      await updateVariants(client, productId, variants, changes, title, subtitle, titleUnchanged);
+
+      await client.query(
+        `UPDATE products SET title = $2, subtitle = $3,
+         image = CASE WHEN $4::boolean THEN $5::text ELSE image END,
+         category_id = CASE WHEN $6::boolean THEN $7::bigint ELSE category_id END
+         WHERE id = $1`,
+        [productId, title, subtitle, hasImages, images[0] ?? null, hasCategory, category],
+      );
+      if (hasImages) {
+        await client.query('DELETE FROM product_images WHERE product_id = $1', [productId]);
+        for (const [index, image] of images.entries()) {
+          await client.query(
+            `INSERT INTO product_images (product_id, image_url, is_primary, sort_order, created_at)
+             VALUES ($1, $2, $3, $4, now())`,
+            [productId, image, index === 0, index],
           );
         }
       }
-
-      const newPrice =
-        body.price === undefined ? null : price(body.price);
-
-      await client.query(
-        `UPDATE products SET
-           title = COALESCE($2, title),
-           subtitle = COALESCE($3, subtitle),
-           price = COALESCE($4, price),
-           image = CASE WHEN $5::boolean THEN $6::text ELSE image END,
-           category_id = CASE WHEN $7::boolean THEN $8::bigint ELSE category_id END
-         WHERE id = $1`,
-        [
-          productId,
-          body.title === undefined
-            ? null
-            : requiredText(body.title, 'a product name', 150),
-          body.subtitle === undefined
-            ? null
-            : requiredText(body.subtitle, 'a description', 5000),
-          newPrice,
-          hasImage,
-          hasImage ? productImage(body.image) : null,
-          hasCategory,
-          categoryId ?? null,
-        ],
-      );
-
-      if (newPrice !== null) {
-        await client.query(
-          `UPDATE product_variants
-           SET price = $2
-           WHERE product_id = $1 AND is_default = true`,
-          [productId, newPrice],
-        );
-      }
-
-      if (body.stock !== undefined) {
-        await client.query(
-          `UPDATE product_variants
-           SET stock = $2
-           WHERE product_id = $1 AND is_default = true`,
-          [productId, integer(body.stock, 'stock', 0)],
-        );
-      }
-
-      if (hasImage) {
-        const image = productImage(body.image);
-
-        await client.query(
-          `UPDATE product_images
-           SET is_primary = false
-           WHERE product_id = $1 AND is_primary = true`,
-          [productId],
-        );
-
-        const existingImage = await client.query(
-          `SELECT id
-           FROM product_images
-           WHERE product_id = $1 AND image_url = $2
-           LIMIT 1`,
-          [productId, image],
-        );
-
-        if (existingImage.rowCount) {
-          await client.query(
-            'UPDATE product_images SET is_primary = true WHERE id = $1',
-            [existingImage.rows[0].id],
-          );
-        } else {
-          await client.query(
-            `INSERT INTO product_images
-             (product_id, image_url, is_primary, sort_order, created_at)
-             VALUES ($1, $2, true, 0, now())`,
-            [productId, image],
-          );
-        }
-      }
-
-      await client.query(
-        `UPDATE products
-         SET stock = (
-           SELECT COALESCE(SUM(stock), 0)
-           FROM product_variants
-           WHERE product_id = $1
-         )
-         WHERE id = $1`,
-        [productId],
-      );
+      await syncProductInventory(client, productId);
     });
 
     const { rows: [updated] } = await database().query(
-      `SELECT ${productFields}
-       FROM products
-       WHERE id = $1`,
+      `SELECT ${productFields} FROM products WHERE id = $1`,
       [productId],
     );
-
     res.json(updated);
   },
 );

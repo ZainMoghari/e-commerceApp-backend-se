@@ -37,9 +37,9 @@ export function address(value: unknown): string {
   return requiredText(value, 'a delivery address', 1000);
 }
 
-export function integer(value: unknown, field: string, min: number): number {
-  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > maxInteger) {
-    throw new ApiError(422, `Enter a whole number for ${field} between ${min} and ${maxInteger}.`,
+export function integer(value: unknown, field: string, min: number, max = maxInteger): number {
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < min || value > max) {
+    throw new ApiError(422, `Enter a whole number for ${field} between ${min} and ${max}.`,
       'INVALID_FIELD');
   }
   return value;

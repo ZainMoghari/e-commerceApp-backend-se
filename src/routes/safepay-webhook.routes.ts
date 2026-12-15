@@ -2,6 +2,7 @@
 import { createHmac, timingSafeEqual } from 'node:crypto';
 import express, { Router } from 'express';
 import { database } from '../config/db';
+import { cents } from '../utils/money';
 
 export const safepayWebhookRoutes = Router();
 
@@ -174,7 +175,7 @@ safepayWebhookRoutes.post(
       }
 
       const order = orderResult.rows[0];
-      const expectedAmount = Math.round(Number(order.total) * 100);
+      const expectedAmount = Number(cents(order.total));
 
       // 5. Verify tracker, amount, currency and payment method.
       if (
@@ -198,17 +199,11 @@ safepayWebhookRoutes.post(
         order.status === 'Cancelled' ||
         order.payment_status === 'Failed'
       ) {
+        await client.query('UPDATE orders SET refund_review_required = true WHERE id = $1', [order.id]);
         await client.query('COMMIT');
 
         console.error(
-          'IMPORTANT: Safepay payment succeeded for a cancelled order.',
-          {
-            orderId: order.id,
-            paymentReference: order.payment_reference,
-            eventToken: event.token,
-            amount,
-            currency,
-          },
+          'Safepay payment requires refund reconciliation for order', order.id,
         );
 
         return res.status(200).json({

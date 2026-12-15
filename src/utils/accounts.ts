@@ -2,7 +2,7 @@ import { hash } from 'bcryptjs';
 import { transaction } from '../config/db';
 import { ApiError } from '../middleware/error.middleware';
 
-export type Role = 'customer' | 'admin';
+export type Role = 'customer' | 'admin' | 'delivery';
 
 export interface User {
   id: number;

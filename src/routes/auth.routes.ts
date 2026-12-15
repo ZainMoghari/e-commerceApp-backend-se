@@ -35,12 +35,13 @@ authRoutes.post('/login', limitLogin, async (req, res) => {
   const email = emailAddress(input.email);
   const secret = password(input.password);
   const { rows } = await database().query<User & { password_hash: string }>(
-    `SELECT ${userFields}, password_hash FROM users WHERE lower(email) = $1 LIMIT 2`, [email],
+    `SELECT ${userFields}, password_hash FROM users WHERE lower(email) = $1
+       AND (role <> 'delivery' OR staff_active) LIMIT 2`, [email],
   );
   // An older database could contain two accounts whose emails differ only by case.
   const account = rows.length === 1 ? rows[0] : undefined;
   const matches = await compare(secret, account?.password_hash ?? dummyHash);
-  if (!account || !matches || !['customer', 'admin'].includes(account.role)) {
+  if (!account || !matches || !['customer', 'admin', 'delivery'].includes(account.role)) {
     throw new ApiError(401, 'Incorrect email or password.', 'INVALID_CREDENTIALS');
   }
 
@@ -49,11 +50,14 @@ authRoutes.post('/login', limitLogin, async (req, res) => {
     throw new Error('SESSION_TTL_HOURS must be from 1 to 8760.');
   }
   const token = randomBytes(32).toString('base64url');
-  await database().query(
+  const session = await database().query(
     `INSERT INTO sessions (user_id, token_hash, created_at, expires_at)
-     VALUES ($1, $2, now(), now() + $3 * interval '1 hour')`,
+     SELECT id, $2, now(), now() + $3 * interval '1 hour'
+     FROM users WHERE id = $1 AND (role <> 'delivery' OR staff_active)
+     FOR SHARE`,
     [account.id, tokenHash(token), hours],
   );
+  if (!session.rowCount) throw new ApiError(401, 'Incorrect email or password.', 'INVALID_CREDENTIALS');
   const { password_hash: _hash, ...user } = account;
   res.json({ token, user });
 });

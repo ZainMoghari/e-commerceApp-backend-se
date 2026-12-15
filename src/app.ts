@@ -5,10 +5,12 @@ import { database } from './config/db';
 import { ApiError, handleError } from './middleware/error.middleware';
 import { authRoutes } from './routes/auth.routes';
 import { cartRoutes } from './routes/cart.routes';
-import { adminOrderRoutes, orderRoutes } from './routes/order.routes';
+import { adminOrderRoutes, deliveryOrderRoutes, orderRoutes } from './routes/order.routes';
+import { deliveryStaffRoutes } from './routes/delivery.routes';
 import { productRoutes } from './routes/product.routes';
 import { userRoutes } from './routes/user.routes';
 import { safepayWebhookRoutes } from './routes/safepay-webhook.routes';
+import { storeRoutes } from './routes/store.routes';
 
 const app = express();
 
@@ -85,10 +87,13 @@ if (process.env.NODE_ENV !== 'production') {
 
 app.use('/api/auth', authRoutes);
 app.use('/api', productRoutes);
+app.use('/api', storeRoutes);
 app.use('/api/cart', cartRoutes);
 app.use('/api/me', userRoutes);
 app.use('/api/orders', orderRoutes);
 app.use('/api/admin/orders', adminOrderRoutes);
+app.use('/api/admin/delivery-staff', deliveryStaffRoutes);
+app.use('/api/delivery/orders', deliveryOrderRoutes);
 
 app.use((_req, _res, next) =>
   next(new ApiError(404, 'Route not found.', 'NOT_FOUND')),

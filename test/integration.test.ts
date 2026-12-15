@@ -36,6 +36,8 @@ interface Cart {
   items: CartItem[];
   totalItems: number;
   total: string | number;
+  deliveryFee: string;
+  taxRates: Record<string, number>;
 }
 
 interface Order {
@@ -62,6 +64,8 @@ const emptyCart: Cart = {
   items: [],
   totalItems: 0,
   total: '0.00',
+  deliveryFee: '200.00',
+  taxRates: {'Cash on Delivery': 1500, 'Credit Card': 500},
 };
 
 test(
@@ -166,6 +170,7 @@ process.env.SAFEPAY_WEBHOOK_SECRET = 'test-safepay-webhook-secret';
 
     await db.query(readFileSync('test/schema.sql', 'utf8'));
     await db.query(readFileSync('migrations/001_catalog.sql', 'utf8'));
+    await db.query(readFileSync('migrations/002_store_operations.sql', 'utf8'));
 
     const { default: app } = await import('../src/app.js');
     const { close, request } = await startHttp(app);
@@ -288,6 +293,7 @@ const sendSafepayWebhook = (
     const expectedCart = async (
       items: Array<{ product: Product; quantity: number }>,
     ): Promise<Cart> => ({
+      ...emptyCart,
       items: await Promise.all(
         items.map(({ product: item, quantity }) =>
           cartItem(item, quantity),
@@ -1335,20 +1341,29 @@ assert.equal(emptyCheckout.status, 409);
           (result) => result.status === 201,
         )!.body;
 
-        assert.deepEqual(order, {
+        const { items: snapshots, ...placedOrder } = order;
+        assert.deepEqual(placedOrder, {
   id: order.id,
   email: credentials.email,
-  total: '0.40',
+  recipient: credentials.name,
+  total: '200.46',
   status: 'Pending',
   payment_method: 'Cash on Delivery',
   payment_status: 'Pending',
   currency: 'PKR',
   canCancel: true,
-  items: [
+  deliveryAddress: 'Delivery Street',
+  deliveryStaffId: null,
+  deliveryStaffName: null,
+  createdAt: placedOrder.createdAt,
+  tracking: [],
+  refundStatus: null,
+  invoice: { subtotal: '0.40', deliveryFee: '200.00', taxRateBps: 1500, taxAmount: '0.06', total: '200.46' },
+});
+        assert.deepEqual(snapshots.map(({ name, quantity }) => ({ name, quantity })), [
     { name: product.title, quantity: 2 },
     { name: secondProduct.title, quantity: 1 },
-  ],
-});
+  ]);
 
         assert.equal(await stock(product.id), 3);
         assert.equal(await stock(secondProduct.id), 1);
@@ -1466,13 +1481,7 @@ assert.equal(emptyCheckout.status, 409);
 
         assert.deepEqual(
           (await list(buyer)).body,
-          [
-            {
-              ...order,
-              status: 'Cancelled',
-              canCancel: false,
-            },
-          ],
+          [results.find((result) => result.status === 200)!.body],
         );
 
         assert.equal(await stock(product.id), 5);
@@ -1580,18 +1589,14 @@ assert.equal(emptyCheckout.status, 409);
           409,
         );
 
-        assert.deepEqual(
-          (await setStatus(winner.id, 'Processing')).body,
-          {
-            ...winner,
-            status: 'Processing',
-            canCancel: false,
-          },
-        );
+        const processing = await setStatus(winner.id, 'Processing');
+        assert.equal(processing.body.status, 'Processing');
+        assert.equal(processing.body.canCancel, false);
+        assert.equal((await list(owner)).body.find((row) => row.id === winner.id)?.canCancel, true);
 
         assert.equal(
           (await cancel(owner, winner.id)).status,
-          409,
+          200,
         );
 
         const adminCancels = await Promise.all([
@@ -2068,6 +2073,191 @@ assert.deepEqual(cancelledStatus.rows[0], {
       assert.equal((await metrics()).rating, 4);
       assert.equal((await metrics()).reviewCount, 1);
     });
+    await t.test('existing product variant append, image fallbacks and recommendations', async () => {
+      type Gallery = Product & {
+        mainImage: string | null;
+        categoryId: string;
+        variants: Array<{ id: number; name: string; stock: number; price: string; isActive: boolean }>;
+      };
+      const details = (productId: number) =>
+        request<Gallery>('GET', api + '/products/' + productId, { token: buyer });
+      const catalogProduct = await request<Gallery[]>(
+        'GET', api + '/products?search=Studio%20Headphones', { token: buyer },
+      );
+      const item = (await details(catalogProduct.body[0].id)).body;
+      assert.equal(item.mainImage, null);
+      assert.equal(item.image, 'https://example.test/black-side.png');
+      assert.equal(catalogProduct.body[0].image, item.image);
+      const blue = 'https://example.test/blue-studio.png';
+      const black = item.variants[0];
+      await approval(blue, item.title, item.subtitle, 'Blue');
+      const patch = (productId: number, body: object) =>
+        request<Product>('PATCH', api + '/admin/products/' + productId, { token: admin, body });
+      const draft = { name: 'Blue', sku: 'STUDIO-W', price: 25, stock: 3, images: [blue] };
+      assert.equal((await patch(item.id, { variants: [draft] })).status, 409);
+      assert.deepEqual((await details(item.id)).body.variants, item.variants);
+      assert.equal((await patch(item.id, { variants: [{ ...draft, sku: 'STUDIO-BLUE' },
+        { id: black.id, price: 22, stock: 3, expectedStock: 5 }] })).status, 200);
+      const updated = (await details(item.id)).body;
+      assert.equal(updated.variants[0].id, black.id);
+      assert.equal(updated.variants[0].stock, 3);
+      assert.deepEqual(updated.variants[1], item.variants[1]);
+      assert.equal(updated.variants[2].name, 'Blue');
+      assert(!item.variants.some((variant) => variant.id === updated.variants[2].id));
+
+      const main = 'https://example.test/studio-main.png';
+      await approval(main, item.title, item.subtitle);
+      assert.equal((await patch(item.id, { images: [main] })).body.image, main);
+      assert.equal((await details(item.id)).body.mainImage, main);
+      assert.equal((await request('DELETE', api + '/cart', { token: buyer })).status, 200);
+      const selected = await request<Cart>('POST', api + '/cart/items', {
+        token: buyer, body: { variantId: updated.variants[2].id, quantity: 1 },
+      });
+      assert.equal(selected.body.items[0].product.image, blue);
+      assert.equal((await patch(item.id, { variants: [{ id: updated.variants[2].id, isActive: false }] })).status, 200);
+      assert.equal((await buy(buyer)).status, 409);
+      assert.equal((await patch(item.id, { variants: [{ id: updated.variants[2].id, isActive: true }] })).status, 200);
+
+      const legacy = await db.query<{ id: number }>(
+        "INSERT INTO products(title, subtitle, price, stock, category_id) VALUES ('Legacy cable','USB cable',20,0,$1) RETURNING id",
+        [item.categoryId],
+      );
+      const legacyId = legacy.rows[0].id;
+      const legacyPhoto = 'https://example.test/cable.png';
+      await approval(legacyPhoto, 'Legacy cable', 'USB cable', 'Black');
+      assert.equal((await patch(legacyId, { variants: [
+        { name: 'Black', sku: 'LEGACY-CABLE', stock: 3, price: 20, images: [legacyPhoto] },
+      ] })).status, 200);
+      assert.equal((await details(legacyId)).body.image, legacyPhoto);
+      const recommended = await request<Array<Product & { quickAddVariantId: string }>>(
+        'GET', api + '/cart/recommendations', { token: buyer },
+      );
+      assert.equal(recommended.status, 200);
+      assert.equal(recommended.body[0].id, legacyId);
+      assert.equal(recommended.body[0].image, legacyPhoto);
+      assert(recommended.body[0].quickAddVariantId);
+      assert(recommended.body.every((entry) => entry.id !== item.id && entry.stock > 0));
+      assert.equal(new Set(recommended.body.map((entry) => entry.id)).size, recommended.body.length);
+      assert.equal((await request('GET', api + '/cart/recommendations', { token: admin })).status, 403);
+    });
+
+    await t.test('store invoices, delivery permissions, order tracking, and written reviews', async () => {
+      type DeliveryOrder = Order & {
+        invoice: { subtotal: string; taxAmount: string; deliveryFee: string; total: string };
+        tracking: Array<{ status: string }>; deliveryStaffName: string;
+        items: Array<{ image: string; productId: number }>;
+      };
+      const settingsPath = api + '/store-settings';
+      const settings = await request<Record<string, unknown>>('GET', settingsPath);
+      assert.equal(settings.body.deliveryFee, '200.00');
+      assert.equal(settings.body.deliveryName, 'Hyper Delivery');
+      const putSettings = (token: string, body: object) =>
+        request('PUT', api + '/admin/store-settings', { token, body });
+      assert.equal((await putSettings(buyer, settings.body)).status, 403);
+      assert.equal((await putSettings(admin, { ...settings.body, phone: 'broken' })).status, 422);
+      assert.equal((await putSettings(admin, { ...settings.body, deliveryFee: '-1' })).status, 422);
+      assert.equal((await putSettings(admin, { ...settings.body, deliveryFee: '175.05' })).status, 200);
+      const axios = require('node:module').createRequire(require.resolve('@sfpy/node-core'))('axios').default;
+      const originalAdapter = axios.defaults.adapter;
+      let cardAmount: number | undefined;
+      axios.defaults.adapter = async (config: { url: string; data: string }) => {
+        const passport = config.url.endsWith('/passport/v1/token');
+        if (!passport) {
+          const payload = JSON.parse(config.data);
+          assert.equal(payload.currency, 'PKR');
+          cardAmount = payload.amount;
+        }
+        return {
+          status: 200, statusText: 'OK', headers: {}, config,
+          data: { data: passport ? 'passport-fixture' : { tracker: { token: 'card-invoice-fixture' } } },
+        };
+      };
+      try {
+        const card = await request<DeliveryOrder>('POST', api + '/orders', {
+          token: buyer, body: { paymentMethod: 'Credit Card', expectedTotal: '201.30' },
+        });
+        assert.equal(card.status, 201, JSON.stringify(card.body));
+        assert.equal(cardAmount, 20130);
+        assert.deepEqual(card.body.invoice, {
+          subtotal: '25.00', taxAmount: '1.25', taxRateBps: 500, deliveryFee: '175.05', total: '201.30',
+        });
+        assert.equal((await cancel(buyer, card.body.id)).status, 200);
+      } finally {
+        axios.defaults.adapter = originalAdapter;
+      }
+      const stale = await request('POST', api + '/orders', { token: buyer,
+        body: { paymentMethod: 'Cash on Delivery', expectedTotal: '999.00' } });
+      assert.equal(stale.status, 409);
+      assert.equal((stale.body as { code: string }).code, 'INVOICE_CHANGED');
+      const placed = await request<DeliveryOrder>('POST', api + '/orders', { token: buyer, body: checkoutBody });
+      assert.equal(placed.status, 201);
+      assert.deepEqual(placed.body.invoice, {
+        subtotal: '25.00', taxAmount: '3.75', taxRateBps: 1500, deliveryFee: '175.05', total: '203.80',
+      });
+      assert.equal(placed.body.items[0].image, 'https://example.test/blue-studio.png');
+      assert.equal((await putSettings(admin, { ...settings.body, deliveryFee: '50.00' })).status, 200);
+      const stored = await request<DeliveryOrder[]>('GET', api + '/orders', { token: buyer });
+      assert.deepEqual(stored.body.find((entry) => entry.id === placed.body.id)?.invoice, placed.body.invoice);
+
+      const staffPath = api + '/admin/delivery-staff';
+      const createStaff = (token: string, email: string) => request<{ id: number }>('POST', staffPath,
+        { token, body: { name: 'Delivery fixture', email, password: credentials.password } });
+      assert.equal((await createStaff(buyer, 'denied@example.test')).status, 403);
+      const first = await createStaff(admin, 'delivery@example.test');
+      const second = await createStaff(admin, 'other.delivery@example.test');
+      assert.equal(first.status, 201);
+      assert.equal(second.status, 201);
+      const staff = (await login('delivery@example.test')).body.token;
+      const other = (await login('other.delivery@example.test')).body.token;
+      const orderId = placed.body.id;
+      const deliveryPath = api + '/delivery/orders';
+      const assigned = (token: string) => request<DeliveryOrder[]>('GET', deliveryPath, { token });
+      const assign = (token: string, staffId: number) => request('PUT',
+        api + '/admin/orders/' + orderId + '/delivery', { token, body: { staffId } });
+      const advance = (token: string, status: string) => request<DeliveryOrder>('PATCH',
+        deliveryPath + '/' + orderId + '/status', { token, body: { status } });
+      assert.equal((await assigned(buyer)).status, 403);
+      assert.equal((await assigned(admin)).status, 403);
+      assert.equal((await request('GET', staffPath, { token: staff })).status, 403);
+      assert.equal((await request('GET', api + '/admin/orders', { token: staff })).status, 403);
+      assert.equal((await putSettings(staff, settings.body)).status, 403);
+      assert.equal((await assign(buyer, first.body.id)).status, 403);
+      assert.equal((await assign(admin, customer.id)).status, 422);
+      assert.equal((await assign(admin, first.body.id)).status, 200);
+      assert.deepEqual((await assigned(staff)).body.map((entry) => entry.id), [orderId]);
+      assert.deepEqual((await assigned(other)).body, []);
+      assert.equal((await advance(other, 'Shipped')).status, 404);
+      assert.equal((await advance(staff, 'Cancelled')).status, 422);
+      assert.equal((await advance(staff, 'Shipped')).status, 409);
+      assert.equal((await setStatus(orderId, 'Processing')).status, 200);
+      assert.equal((await setStatus(orderId, 'Ready for Delivery')).status, 200);
+      assert.equal((await advance(staff, 'Shipped')).body.status, 'Shipped');
+      assert.equal((await cancel(buyer, orderId)).status, 409);
+      const completed = await advance(staff, 'Completed');
+      assert.equal(completed.status, 200);
+      assert.deepEqual(completed.body.tracking.map((entry) => entry.status),
+        ['Processing', 'Ready for Delivery', 'Shipped', 'Completed']);
+      assert.equal((await assign(admin, second.body.id)).status, 409);
+      const disabled = await request('PATCH', staffPath + '/' + first.body.id,
+        { token: admin, body: { active: false } });
+      assert.equal(disabled.status, 200);
+      assert.equal((await assigned(staff)).status, 401);
+
+      const productId = placed.body.items[0].productId;
+      const reviewPath = api + '/products/' + productId + '/review';
+      const review = (token: string, body: object) => request('PUT', reviewPath, { token, body });
+      assert.equal((await review(secondBuyer, { rating: 5, body: 'Unverified' })).status, 403);
+      assert.equal((await review(buyer, { rating: 5, body: 'Clear sound.' })).status, 200);
+      assert.equal((await review(buyer, { rating: 4 })).status, 200);
+      const details = await request<{ reviewCount: number; rating: number; soldToday: number;
+        reviews: Array<{ body: string }>; myReview: string }>('GET', api + '/products/' + productId, { token: buyer });
+      assert.equal(details.body.reviewCount, 1);
+      assert.equal(details.body.rating, 4);
+      assert.equal(details.body.myReview, 'Clear sound.');
+      assert.equal(details.body.reviews[0].body, 'Clear sound.');
+      assert.equal(details.body.soldToday, 6);
+    });
+
     await t.test(
       'repeated failed login requests are throttled',
       async () => {

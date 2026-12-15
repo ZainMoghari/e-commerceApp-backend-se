@@ -7,7 +7,7 @@ import { database, transaction } from '../config/db';
 import { authenticate, authorize } from '../middleware/auth.middleware';
 import { ApiError, errorCode } from '../middleware/error.middleware';
 import { assertVerifiedImages, parseImageUrls, verifyAndUploadImage } from '../services/catalog-images.service';
-import { reviewEligibility, reviewSummary, salesToday, syncProductInventory } from '../utils/catalog';
+import { catalogImage, mainImage, reviewEligibility, reviewSummary, salesToday, syncProductInventory } from '../utils/catalog';
 import {
   bodyObject,
   id,
@@ -22,7 +22,7 @@ export const productRoutes = Router();
 const admin = authorize('admin');
 
 const productFields =
-  'id, title, subtitle, price, image, COALESCE(stock, 0) AS stock';
+  `p.id, p.title, p.subtitle, p.price, ${catalogImage} AS image, COALESCE(p.stock, 0) AS stock`;
 
 type AttributeInput = {
   name: string;
@@ -406,9 +406,18 @@ async function readProduct(productId: number, userId: number, customer: boolean)
     `SELECT
        ${productFields},
        p.category_id AS "categoryId",
+       ${mainImage} AS "mainImage",
        reviews.rating,
        COALESCE(reviews.count, 0) AS "reviewCount",
+       COALESCE(sales.units, 0) AS "soldToday",
        (SELECT rating FROM product_reviews WHERE product_id = p.id AND user_id = $2) AS "myRating",
+       (SELECT body FROM product_reviews WHERE product_id = p.id AND user_id = $2) AS "myReview",
+       COALESCE((
+         SELECT json_agg(json_build_object('rating', rating, 'body', body, 'updatedAt', updated_at)
+                         ORDER BY updated_at DESC)
+         FROM (SELECT rating, body, updated_at FROM product_reviews
+               WHERE product_id = p.id ORDER BY updated_at DESC, user_id LIMIT 20) recent
+       ), '[]'::json) AS "reviews",
        ($3::boolean AND ${reviewEligibility('p.id', '$2')}) AS "canReview",
        COALESCE((
          SELECT json_agg(
@@ -417,7 +426,7 @@ async function readProduct(productId: number, userId: number, customer: boolean)
              'url', pi.image_url,
              'isPrimary', pi.is_primary,
              'sortOrder', pi.sort_order
-           ) ORDER BY pi.sort_order, pi.id
+           ) ORDER BY pi.is_primary DESC, pi.sort_order, pi.id
          )
          FROM product_images pi
          WHERE pi.product_id = p.id
@@ -476,6 +485,7 @@ async function readProduct(productId: number, userId: number, customer: boolean)
        ), '[]'::json) AS variants
      FROM products p
      LEFT JOIN (${reviewSummary}) reviews ON reviews.product_id = p.id
+     LEFT JOIN (${salesToday}) sales ON sales.product_id = p.id
      WHERE p.id = $1`,
     [productId, userId, customer],
   );
@@ -565,7 +575,7 @@ productRoutes.get('/products', authenticate, async (req, res) => {
   const categoryId = req.query.categoryId === undefined ? null : id(req.query.categoryId);
 
   const { rows } = await database().query(
-    `SELECT p.id, p.title, p.subtitle, p.price, p.image, COALESCE(p.stock, 0) AS stock,
+    `SELECT ${productFields},
             p.category_id AS "categoryId", reviews.rating,
             COALESCE(reviews.count, 0) AS "reviewCount",
             COALESCE(sales.units, 0) AS "soldToday"
@@ -601,15 +611,19 @@ productRoutes.get('/products/:id', authenticate, async (req, res) => {
 productRoutes.put('/products/:id/review', authenticate, authorize('customer'), async (req, res) => {
   const productId = id(req.params.id);
   const userId = res.locals.session.user.id;
-  const rating = integer(bodyObject(req.body).rating, 'rating', 1, 5);
+  const input = bodyObject(req.body);
+  const rating = integer(input.rating, 'rating', 1, 5);
+  const comment = input.body == null || input.body === '' ? null : requiredText(input.body, 'a review', 1500);
 
   const result = await database().query(
-    `INSERT INTO product_reviews (product_id, user_id, rating)
-     SELECT $1, $2, $3 WHERE ${reviewEligibility('$1', '$2')}
+    `INSERT INTO product_reviews (product_id, user_id, rating, body)
+     SELECT $1, $2, $3, $4 WHERE ${reviewEligibility('$1', '$2')}
      ON CONFLICT (product_id, user_id) DO UPDATE
-       SET rating = EXCLUDED.rating, updated_at = now()
-     RETURNING rating`,
-    [productId, userId, rating],
+       SET rating = EXCLUDED.rating,
+           body = CASE WHEN $5::boolean THEN EXCLUDED.body ELSE product_reviews.body END,
+           updated_at = now()
+     RETURNING rating, body`,
+    [productId, userId, rating, comment, input.body !== undefined],
   );
   if (!result.rowCount) {
     throw new ApiError(403, 'You can rate this product after your order is completed.', 'PURCHASE_REQUIRED');
@@ -623,6 +637,49 @@ async function saveVariantImages(client: PoolClient, variantId: string, images: 
       'INSERT INTO variant_images (variant_id, image_url, sort_order) VALUES ($1, $2, $3)',
       [variantId, image, index],
     );
+  }
+}
+
+async function appendVariants(
+  client: PoolClient, productId: number, changes: Record<string, unknown>[], title: string, description: string,
+) {
+  if (!changes.length) return;
+  const { rows: [current] } = await client.query<{ count: number; has_default: boolean }>(
+    `SELECT count(*)::int AS count, COALESCE(bool_or(is_default), false) AS has_default
+     FROM product_variants WHERE product_id = $1`, [productId],
+  );
+  if (current.count + changes.length > 200) {
+    throw new ApiError(422, 'A product can have up to 200 options.', 'INVALID_VARIANTS');
+  }
+  const { rows } = await client.query<{
+    id: string; name: string; input_type: 'text' | 'select'; affects_stock: boolean;
+    is_required: boolean; options: Record<string, string>;
+  }>(
+    `SELECT pa.id, pa.name, pa.input_type, pa.affects_stock, pa.is_required,
+       COALESCE(json_object_agg(ao.value, ao.id::text) FILTER (WHERE ao.id IS NOT NULL), '{}') AS options
+     FROM product_attributes pa LEFT JOIN attribute_options ao ON ao.attribute_id = pa.id
+     WHERE pa.product_id = $1 GROUP BY pa.id`, [productId],
+  );
+  const definitions = new Map(rows.map((row) => [row.name, {
+    id: row.id, inputType: row.input_type, affectsStock: row.affects_stock,
+    isRequired: row.is_required, optionIds: new Map(Object.entries(row.options)),
+  }]));
+  for (const [index, change] of changes.entries()) {
+    const name = requiredText(change.name, 'an option name', 100);
+    const sku = requiredText(change.sku, 'a SKU', 100);
+    const images = parseImageUrls(change.images, 8);
+    if (!images.length) throw new ApiError(400, 'Add at least one option image.', 'OPTION_FIELDS_REQUIRED');
+    const stock = integer(change.stock, 'variant stock', 0);
+    const amount = price(change.price);
+    await assertVerifiedImages(client, images, { title, description, variantName: name });
+    const { rows: [option] } = await client.query<{ id: string }>(
+      `INSERT INTO product_variants (product_id, name, sku, price, stock, is_default, is_active, created_at)
+       VALUES ($1, $2, $3, $4, $5, $6, true, now()) RETURNING id`,
+      [productId, name, sku, amount, stock, !current.has_default && index === 0],
+    );
+    await saveVariantImages(client, option.id, images);
+    await insertVariantValues(client, productId, option.id,
+      change.attributes === undefined ? {} : bodyObject(change.attributes), definitions);
   }
 }
 
@@ -799,8 +856,8 @@ productRoutes.post(
     // Fetch using the exact ID created by this transaction.
     const { rows: [created] } = await database().query(
       `SELECT ${productFields}
-       FROM products
-       WHERE id = $1`,
+       FROM products p
+       WHERE p.id = $1`,
       [productId],
     );
 
@@ -814,6 +871,7 @@ type StoredVariant = {
   sku: string | null;
   stock: number;
   is_default: boolean;
+  is_active: boolean;
   images: string[];
 };
 
@@ -832,7 +890,7 @@ async function updateVariants(
   titleUnchanged: boolean,
 ) {
   const byId = new Map<string, Record<string, unknown>>();
-  for (const change of changes) {
+  for (const change of changes.filter((item) => item.id !== undefined)) {
     const variantId = String(id(change.id));
     if (!stored.some((variant) => variant.id === variantId) || byId.has(variantId)) {
       throw new ApiError(400, 'Use each existing option ID at most once.', 'INVALID_VARIANT');
@@ -859,6 +917,10 @@ async function updateVariants(
       titleUnchanged && sameLabel(current.name, label) ? current.images : [],
     );
     if (!change) continue;
+    const active = optionalBoolean(change.isActive, current.is_active);
+    if (!active && current.is_default) {
+      throw new ApiError(422, 'The default option must stay active.', 'DEFAULT_OPTION_REQUIRED');
+    }
     if (change.stock !== undefined && change.expectedStock !== undefined &&
         integer(change.expectedStock, 'original stock', 0) !== current.stock) {
       throw new ApiError(409, 'Option stock changed. Reopen the product before editing stock.', 'STOCK_CHANGED');
@@ -866,12 +928,13 @@ async function updateVariants(
 
     await client.query(
       `UPDATE product_variants
-       SET name = $3, sku = $4, price = COALESCE($5, price), stock = COALESCE($6, stock)
+       SET name = $3, sku = $4, price = COALESCE($5, price), stock = COALESCE($6, stock), is_active = $7
        WHERE product_id = $1 AND id = $2`,
       [
         productId, current.id, label, sku,
         change.price === undefined ? null : price(change.price),
         change.stock === undefined ? null : integer(change.stock, 'variant stock', 0),
+        active,
       ],
     );
     if (change.images !== undefined) {
@@ -906,7 +969,7 @@ productRoutes.patch(
     await saveProduct(async (client) => {
       // Checkout and cancellation lock option rows before product rows.
       const { rows: variants } = await client.query<StoredVariant>(
-        `SELECT pv.id::text, pv.name, pv.sku, pv.stock, pv.is_default, ARRAY(
+        `SELECT pv.id::text, pv.name, pv.sku, pv.stock, pv.is_default, pv.is_active, ARRAY(
            SELECT image_url FROM variant_images WHERE variant_id = pv.id ORDER BY sort_order
          ) AS images
          FROM product_variants pv WHERE pv.product_id = $1 ORDER BY pv.id FOR UPDATE OF pv`,
@@ -949,6 +1012,7 @@ productRoutes.patch(
         });
       }
       await updateVariants(client, productId, variants, changes, title, subtitle, titleUnchanged);
+      await appendVariants(client, productId, changes.filter((change) => change.id === undefined), title, subtitle);
 
       await client.query(
         `UPDATE products SET title = $2, subtitle = $3,
@@ -971,7 +1035,7 @@ productRoutes.patch(
     });
 
     const { rows: [updated] } = await database().query(
-      `SELECT ${productFields} FROM products WHERE id = $1`,
+      `SELECT ${productFields} FROM products p WHERE p.id = $1`,
       [productId],
     );
     res.json(updated);

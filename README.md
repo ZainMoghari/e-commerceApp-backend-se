@@ -64,6 +64,8 @@ Import [the Postman collection](postman/Hyper-Shop.postman_collection.json) and 
 
 Before deploying the updated backend, point the `DB_*` variables at the target store database and run `npm.cmd run db:migrate:catalog` from this directory. [001_catalog.sql](migrations/001_catalog.sql) runs in a transaction. It adds variant names and galleries, verified image records, product ratings, and catalog indexes. It creates an unnamed default variant with the same price and stock for any older product that has no variants. Existing product, variant, cart, and order IDs are retained.
 
+[002_store_operations.sql](migrations/002_store_operations.sql) adds store settings, invoice and image snapshots, delivery assignments and tracking, the delivery role, and review text. Apply it independently with `npm.cmd run db:migrate:catalog -- 002_store_operations.sql` on a database that already has migration 001. The migration seeds the store profile and PKR 200 fee and leaves the phone and hours unset. Legacy order snapshots retain their original total. The migration uses a short lock timeout and rolls back on failure.
+
 ## Catalog API
 
 All paths are relative to `/api` and require a bearer token.
@@ -75,7 +77,7 @@ All paths are relative to `/api` and require a bearer token.
 | `PUT /products/:id/review` | Customers with a completed purchase can create or replace a rating with `{"rating": 4}`. Returns the saved rating. |
 | `POST /admin/products/verify-image` | Accepts `imageBase64`, `mimeType`, `title`, `description`, and optional `variantName`. Supports JPEG, PNG, and WebP up to 3 MB before encoding. A match includes a Cloudinary `url`. Mismatch and uncertain results include the decision and explanation. |
 | `POST /admin/products` | Accepts an ordered product gallery of up to 20 verified URLs and up to 8 verified URLs per named variant. The first image is the cover. |
-| `PATCH /admin/products/:id` | Accepts ordered gallery replacements and partial edits to existing options using `variants: [{id, name, sku, price, stock, expectedStock, images}]`. Fields other than `id` are optional. Omitting an option or field preserves its data. A stale `expectedStock` returns `409 STOCK_CHANGED`. |
+| `PATCH /admin/products/:id` | Accepts existing option edits by ID and appends new options when the ID is omitted. New options require name, unique SKU, price, stock and verified images. Existing non-default options may be deactivated. A stale `expectedStock` returns `409 STOCK_CHANGED`. |
 | `GET /cart` and cart mutations | Existing `variantId` selection flows include the selected option name and cover image. Checkout records the chosen variant ID and option name in the order snapshot. |
 
 The backend sends the product and option context to Gemini and requires all applicable checks to pass with a confidence score of at least 85. An approved upload goes directly from the server to Cloudinary. Product writes validate the returned URL against the recorded verification context. Identical bytes in the same context reuse a stored approval. Gemini's decision is a catalog consistency check. It cannot establish authenticity. The previous Cloudinary upload-signature route has been retired.
@@ -100,7 +102,22 @@ Login returns a random bearer token and the user. The database stores the token'
 
 Each customer has an independent cart. Cart totals use current product prices. Stock stays available to all customers until checkout commits. Checkout accepts `{"paymentMethod":"Cash on Delivery"}` and reads the delivery address, cart, inventory and prices from PostgreSQL. A transaction takes row locks, saves the order and historical details, deducts inventory and clears the cart before returning success.
 
-Customers can cancel their own Pending orders. Administrators can move Pending orders to Processing, complete Processing orders, and cancel Pending or Processing orders. Cancellation restores stock for still-existing products once. Identical admin status updates return the current order. Order history retains the saved product name, price and delivery address.
+Customers can cancel their own Pending or Processing COD and unpaid card orders. Paid card cancellations require store support. Eligible cancellation restores stock in the same transaction. Valid late card payment notifications on cancelled orders set the order's refund status to manual review. The current integration does not initiate or confirm refunds.
+
+The order invoice contains subtotal, delivery fee, tax in basis points, tax amount, and total. The backend computes these using integer paisa, rounds tax once on the merchandise subtotal, and passes the saved card total to Safepay. The cart exposes its subtotal, current delivery fee and both rates. Cart checkout can send its expected total for stale quote detection. Existing order totals and payment references remain usable after migration.
+
+## Store and delivery API
+
+| Method and path | Contract |
+| --- | --- |
+| `GET /store-settings` | Public store name, delivery name, address, optional phone and hours, and delivery fee. |
+| `PUT /admin/store-settings` | Admin validates and updates the store profile and future order delivery fee. |
+| `GET /cart/recommendations` | Customer recommendations favor in-stock products in cart categories and exclude products already in the cart. |
+| `GET /admin/delivery-staff`, `POST /admin/delivery-staff`, `PATCH /admin/delivery-staff/:id` | List, create, and manage delivery-only accounts. Deactivation revokes their sessions. |
+| `PUT /admin/orders/:id/delivery` | Assign active staff or clear an assignment before shipment. |
+| `GET /delivery/orders`, `PATCH /delivery/orders/:id/status` | Delivery staff read their assignments and move them from Ready for Delivery to Shipped to Completed. |
+
+Configure the real store phone and working hours in Store Settings. Create delivery accounts for actual staff and assign an order before handing it off. No additional deployment secrets are required for these features.
 
 ## Deploy on Vercel
 

@@ -30,7 +30,8 @@ export const authenticate: RequestHandler = async (req, res, next) => {
   const { rows: [user] } = await database().query<User>(
     `SELECT u.id, u.name, u.email, u.role, u.address
      FROM sessions s JOIN users u ON u.id = s.user_id
-     WHERE s.token_hash = $1 AND s.expires_at > now() AND u.role IN ('customer', 'admin')`,
+     WHERE s.token_hash = $1 AND s.expires_at > now()
+       AND (u.role IN ('customer', 'admin') OR (u.role = 'delivery' AND u.staff_active))`,
     [hashed],
   );
   if (!user) throw unauthorized;

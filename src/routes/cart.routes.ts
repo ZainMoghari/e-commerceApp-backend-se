@@ -8,6 +8,9 @@ import { ApiError } from '../middleware/error.middleware';
 import { outOfStock, withLockedCart } from '../utils/cart';
 import { cents, decimal } from '../utils/money';
 import { bodyObject, id, integer } from '../utils/validation';
+import { catalogImage, mainImage, variantImage } from '../utils/catalog';
+import { readStore } from './store.routes';
+import { taxRates } from '../utils/invoice';
 
 export const cartRoutes = Router();
 
@@ -58,9 +61,7 @@ async function readCart(client: Pool | PoolClient, userId: number) {
        p.title,
        p.subtitle,
        pv.price,
-       COALESCE((
-         SELECT image_url FROM variant_images WHERE variant_id = pv.id ORDER BY sort_order LIMIT 1
-       ), CASE WHEN pv.name IS NULL THEN p.image END) AS image,
+       COALESCE(${variantImage}, ${mainImage}) AS image,
        CASE WHEN pv.is_active THEN pv.stock ELSE 0 END AS stock,
        pv.id AS "variantId",
        COALESCE((
@@ -119,8 +120,29 @@ async function readCart(client: Pool | PoolClient, userId: number) {
     items,
     totalItems,
     total: decimal(total),
+    deliveryFee: (await readStore(client)).deliveryFee,
+    taxRates,
   };
 }
+
+cartRoutes.get('/recommendations', async (_req, res) => {
+  const { rows } = await database().query(
+    `SELECT p.id, p.title, p.subtitle, p.price, p.stock, ${catalogImage} AS image,
+       (SELECT min(v.id)::text FROM product_variants v
+        WHERE v.product_id = p.id AND v.is_active
+        HAVING count(*) = 1 AND bool_and(v.is_default AND v.stock > 0)
+          AND NOT EXISTS (SELECT 1 FROM product_attributes pa
+            WHERE pa.product_id = p.id AND pa.is_required AND NOT pa.affects_stock)) AS "quickAddVariantId"
+     FROM products p
+     WHERE EXISTS (SELECT 1 FROM product_variants v WHERE v.product_id = p.id AND v.is_active AND v.stock > 0)
+       AND NOT EXISTS (SELECT 1 FROM cart_items ci WHERE ci.user_id = $1 AND ci.product_id = p.id)
+     ORDER BY EXISTS (SELECT 1 FROM cart_items ci JOIN products selected ON selected.id = ci.product_id
+                       WHERE ci.user_id = $1 AND selected.category_id = p.category_id) DESC,
+              p.id LIMIT 6`,
+    [res.locals.session.user.id],
+  );
+  res.json(rows);
+});
 
 async function resolveVariant(
   client: PoolClient,

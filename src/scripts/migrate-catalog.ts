@@ -2,8 +2,13 @@ import { readFileSync } from 'node:fs';
 import { closeDatabase, database } from '../config/db';
 
 async function main() {
-  await database().query(readFileSync('migrations/001_catalog.sql', 'utf8'));
-  console.log('Applied migrations/001_catalog.sql.');
+  const files = ['001_catalog.sql', '002_store_operations.sql'];
+  const requested = process.argv[2];
+  if (requested && !files.includes(requested)) throw new Error('Unknown migration.');
+  for (const file of requested ? [requested] : files) {
+    await database().query(readFileSync('migrations/' + file, 'utf8'));
+    console.log('Applied migrations/' + file + '.');
+  }
 }
 
 main().catch((error: unknown) => {

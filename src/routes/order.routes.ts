@@ -10,18 +10,20 @@ import {
   fetchSafepayPayment,
 } from '../services/safepay.service';
 import { outOfStock, withLockedCart } from '../utils/cart';
-import { cents, decimal } from '../utils/money';
+import { cents } from '../utils/money';
 import { bodyObject, id } from '../utils/validation';
+import { invoice, paymentMethods, type PaymentMethod } from '../utils/invoice';
+import { mainImage, variantImage } from '../utils/catalog';
+import { readStore } from './store.routes';
 
-const statuses = ['Pending', 'Processing', 'Completed', 'Cancelled'] as const;
+const statuses = ['Pending', 'Processing', 'Ready for Delivery', 'Shipped', 'Completed', 'Cancelled'] as const;
 type Status = (typeof statuses)[number];
-
-const paymentMethods = ['Cash on Delivery', 'Credit Card'] as const;
-type PaymentMethod = (typeof paymentMethods)[number];
 
 const adminTransitions: Record<Status, readonly Status[]> = {
   Pending: ['Processing', 'Cancelled'],
-  Processing: ['Completed', 'Cancelled'],
+  Processing: ['Ready for Delivery', 'Completed', 'Cancelled'],
+  'Ready for Delivery': ['Shipped', 'Cancelled'],
+  Shipped: ['Completed'],
   Completed: [],
   Cancelled: [],
 };
@@ -51,6 +53,12 @@ interface CheckoutItem {
   quantity: number;
   variant_snapshot: SnapshotAttribute[];
   selected_attributes: Record<string, string>;
+  image: string | null;
+}
+
+function customerCanCancel(order: Pick<OrderRow, 'status' | 'payment_method' | 'payment_status'>) {
+  return ['Pending', 'Processing'].includes(order.status) && order.payment_status !== 'Failed' &&
+    (order.payment_method === 'Cash on Delivery' || order.payment_status === 'Pending');
 }
 
 async function readOrders(
@@ -58,21 +66,37 @@ async function readOrders(
   userId: number | null,
   orderId?: number,
   includeUnpaidCard = false,
+  staffId: number | null = null,
 ) {
   const { rows } = await client.query<OrderRow>(
     `SELECT
        o.id,
-       u.email,
+       CASE WHEN $4::integer IS NOT NULL THEN '' ELSE u.email END AS email,
+       u.name AS recipient,
        o.total,
        o.status,
        o.payment_method,
        o.payment_status,
        o.currency,
+       o.delivery_address AS "deliveryAddress",
+       o.delivery_staff_id AS "deliveryStaffId",
+       staff.name AS "deliveryStaffName",
+       o.created_at AS "createdAt",
+       o.tracking,
+       CASE WHEN o.refund_review_required OR (o.status = 'Cancelled' AND o.payment_status = 'Paid')
+         THEN 'Manual review required' ELSE NULL END AS "refundStatus",
+       CASE WHEN o.subtotal IS NOT NULL THEN json_build_object(
+         'subtotal', o.subtotal::text, 'deliveryFee', o.delivery_fee::text, 'taxRateBps', o.tax_rate_bps,
+         'taxAmount', o.tax_amount::text, 'total', o.total::text) END AS invoice,
        COALESCE(
          json_agg(
            json_build_object(
              'name', i.name,
-             'quantity', i.quantity
+             'quantity', i.quantity,
+             'productId', i.product_id,
+             'variantId', COALESCE(i.variant_id_snapshot, i.variant_id)::text,
+             'image', i.image_snapshot,
+             'options', i.variant_snapshot
            )
            ORDER BY i.id
          ) FILTER (WHERE i.id IS NOT NULL),
@@ -80,32 +104,27 @@ async function readOrders(
        ) AS items
      FROM orders o
      JOIN users u ON u.id = o.user_id
+     LEFT JOIN users staff ON staff.id = o.delivery_staff_id
      LEFT JOIN order_items i ON i.order_id = o.id
      WHERE ($1::int IS NULL OR o.user_id = $1)
        AND ($2::int IS NULL OR o.id = $2)
+       AND ($4::integer IS NULL OR o.delivery_staff_id = $4)
        AND (
          $1::int IS NULL
          OR $3::boolean = TRUE
          OR o.payment_method <> 'Credit Card'
          OR o.payment_status = 'Paid'
+         OR o.status = 'Cancelled'
+         OR o.payment_status = 'Pending'
        )
-     GROUP BY o.id, u.email
+     GROUP BY o.id, u.id, staff.id
      ORDER BY o.created_at DESC NULLS LAST, o.id DESC`,
-    [userId, orderId ?? null, includeUnpaidCard],
+    [userId, orderId ?? null, includeUnpaidCard, staffId],
   );
 
   return rows.map((order) => ({
     ...order,
-    canCancel:
-      userId !== null &&
-      order.status === 'Pending' &&
-      (
-        order.payment_method === 'Cash on Delivery' ||
-        (
-          order.payment_method === 'Credit Card' &&
-          order.payment_status === 'Pending'
-        )
-      ),
+    canCancel: userId !== null && customerCanCancel(order),
   }));
 }
 
@@ -130,6 +149,7 @@ function buildVariantSnapshot(
 async function checkout(
   userId: number,
   selectedPaymentMethod: PaymentMethod,
+  expectedTotal?: string,
 ) {
   return withLockedCart(userId, async (client, customer) => {
     // Lock selected variants and read their current prices and stock.
@@ -141,6 +161,7 @@ async function checkout(
          pv.price,
          CASE WHEN pv.is_active THEN pv.stock ELSE 0 END AS stock,
          c.quantity,
+         COALESCE(${variantImage}, ${mainImage}) AS image,
          COALESCE((
            SELECT json_agg(
              json_build_object(
@@ -197,7 +218,7 @@ async function checkout(
       [productIds],
     );
 
-    let total = 0n;
+    let subtotal = 0n;
 
     for (const item of items) {
       if (
@@ -208,25 +229,23 @@ async function checkout(
         throw outOfStock();
       }
 
-      total += cents(item.price) * BigInt(item.quantity);
+      subtotal += cents(item.price) * BigInt(item.quantity);
     }
 
-    if (total > 999_999_999_999n) {
-      throw new ApiError(
-        422,
-        'Your order total is too large.',
-        'ORDER_TOTAL_LIMIT',
-      );
+    const quote = invoice(subtotal, (await readStore(client)).deliveryFee, selectedPaymentMethod);
+    if (expectedTotal !== undefined && cents(expectedTotal) !== cents(quote.total)) {
+      throw new ApiError(409, 'Your invoice changed. Review the updated total and try again.', 'INVOICE_CHANGED');
     }
 
     const {
       rows: [{ id: orderId }],
     } = await client.query<{ id: number }>(
       `INSERT INTO orders
-        (user_id, total, status, delivery_address, payment_method, created_at)
-       VALUES ($1, $2, 'Pending', $3, $4, now())
+        (user_id, total, status, delivery_address, payment_method, created_at, subtotal, delivery_fee, tax_rate_bps, tax_amount)
+       VALUES ($1, $2, 'Pending', $3, $4, now(), $5, $6, $7, $8)
        RETURNING id`,
-      [userId, decimal(total), customer.address, selectedPaymentMethod],
+      [userId, quote.total, customer.address, selectedPaymentMethod,
+        quote.subtotal, quote.deliveryFee, quote.taxRateBps, quote.taxAmount],
     );
 
     // Store a permanent snapshot of all purchased attributes.
@@ -245,9 +264,11 @@ async function checkout(
             name,
             quantity,
             unit_price,
-            variant_snapshot
+            variant_snapshot,
+            image_snapshot,
+            variant_id_snapshot
           )
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $3)`,
         [
           orderId,
           item.product_id,
@@ -256,6 +277,7 @@ async function checkout(
           item.quantity,
           item.price,
           JSON.stringify(snapshot),
+          item.image,
         ],
       );
     }
@@ -434,7 +456,8 @@ async function failOnlineOrder(orderId: number): Promise<void> {
     await client.query(
       `UPDATE orders
        SET status = 'Cancelled',
-           payment_status = 'Failed'
+           payment_status = 'Failed',
+           tracking = tracking || jsonb_build_array(jsonb_build_object('status', 'Cancelled', 'at', now()))
        WHERE id = $1`,
       [orderId],
     );
@@ -445,6 +468,7 @@ async function changeStatus(
   orderId: number,
   status: Status,
   userId: number | null,
+  staffId: number | null = null,
 ) {
   return transaction(async (client) => {
     const { rows: [current] } = await client.query<{
@@ -456,22 +480,37 @@ async function changeStatus(
        FROM orders
        WHERE id = $1
          AND ($2::int IS NULL OR user_id = $2)
+         AND ($3::int IS NULL OR delivery_staff_id = $3)
        FOR NO KEY UPDATE`,
-      [orderId, userId],
+      [orderId, userId, staffId],
     );
 
     if (!current) {
       throw new ApiError(404, 'Order not found.', 'ORDER_NOT_FOUND');
     }
 
+    if (staffId !== null) {
+      const active = await client.query(
+        "SELECT 1 FROM users WHERE id = $1 AND role = 'delivery' AND staff_active FOR SHARE", [staffId],
+      );
+      if (!active.rowCount) throw new ApiError(403, 'Your delivery account is inactive.', 'FORBIDDEN');
+    }
+    if (userId !== null && current.payment_method === 'Credit Card' && current.payment_status === 'Paid' &&
+        ['Pending', 'Processing'].includes(current.status)) {
+      throw new ApiError(409, 'Contact Hyper Shop to request cancellation of this paid order.', 'MANUAL_REFUND_REQUIRED');
+    }
+
     const repeatedAdminUpdate =
-      userId === null && current.status === status;
+      userId === null && staffId === null && current.status === status;
 
     if (!repeatedAdminUpdate) {
       const allowed =
-        userId === null
+        staffId !== null
+          ? (current.status === 'Ready for Delivery' && status === 'Shipped') ||
+            (current.status === 'Shipped' && status === 'Completed')
+          : userId === null
           ? adminTransitions[current.status]?.includes(status)
-          : current.status === 'Pending' && status === 'Cancelled';
+          : customerCanCancel(current) && status === 'Cancelled';
 
       if (!allowed) {
         throw new ApiError(
@@ -484,7 +523,6 @@ async function changeStatus(
       const customerCancellingUnpaidCard =
         userId !== null &&
         status === 'Cancelled' &&
-        current.status === 'Pending' &&
         current.payment_method === 'Credit Card' &&
         current.payment_status === 'Pending';
 
@@ -507,6 +545,7 @@ async function changeStatus(
       await client.query(
         `UPDATE orders
          SET status = $2::text,
+             tracking = tracking || jsonb_build_array(jsonb_build_object('status', $2::text, 'at', now())),
              payment_status = CASE
                WHEN payment_method = 'Credit Card'
                  AND payment_status = 'Pending'
@@ -524,6 +563,7 @@ async function changeStatus(
       userId,
       orderId,
       true,
+      staffId,
     );
 
     return order;
@@ -687,14 +727,19 @@ orderRoutes.post('/', async (req, res) => {
   }
 
   const userId = res.locals.session.user.id;
+  const expectedTotal = body.expectedTotal;
+  if (expectedTotal !== undefined &&
+      (typeof expectedTotal !== 'string' || !/^\d{1,10}(\.\d{1,2})?$/.test(expectedTotal))) {
+    throw new ApiError(422, 'The quoted total is invalid.', 'INVALID_TOTAL');
+  }
 
   if (selectedPaymentMethod === 'Cash on Delivery') {
-    const order = await checkout(userId, selectedPaymentMethod);
+    const order = await checkout(userId, selectedPaymentMethod, expectedTotal);
     res.status(201).json(order);
     return;
   }
 
-  const order = await checkout(userId, selectedPaymentMethod);
+  const order = await checkout(userId, selectedPaymentMethod, expectedTotal);
   const amountInPaisa = Number(cents(order.total));
 
   let payment: Awaited<ReturnType<typeof createSafepayCheckout>>;
@@ -762,8 +807,46 @@ orderRoutes.post('/:id/cancel', async (req, res) => {
 });
 
 export const adminOrderRoutes = Router();
+export const deliveryOrderRoutes = Router();
 
 adminOrderRoutes.use(authenticate, authorize('admin'));
+deliveryOrderRoutes.use(authenticate, authorize('delivery'));
+
+deliveryOrderRoutes.get('/', async (_req, res) => {
+  res.json(await readOrders(database(), null, undefined, true, res.locals.session.user.id));
+});
+
+deliveryOrderRoutes.patch('/:id/status', async (req, res) => {
+  const status = bodyObject(req.body).status;
+  if (status !== 'Shipped' && status !== 'Completed') {
+    throw new ApiError(422, 'Choose Out for Delivery or Completed.', 'INVALID_STATUS');
+  }
+  res.json(await changeStatus(id(req.params.id), status, null, res.locals.session.user.id));
+});
+
+adminOrderRoutes.put('/:id/delivery', async (req, res) => {
+  const orderId = id(req.params.id);
+  const assignee = bodyObject(req.body).staffId;
+  const staffId = assignee === null ? null : id(assignee);
+  const order = await transaction(async (client) => {
+    const { rows: [current] } = await client.query<{ status: Status }>(
+      'SELECT status FROM orders WHERE id = $1 FOR NO KEY UPDATE', [orderId],
+    );
+    if (!current) throw new ApiError(404, 'Order not found.', 'ORDER_NOT_FOUND');
+    if (['Completed', 'Cancelled'].includes(current.status) || (current.status === 'Shipped' && staffId === null)) {
+      throw new ApiError(409, 'This delivery assignment cannot be changed.', 'INVALID_TRANSITION');
+    }
+    if (staffId !== null) {
+      const staff = await client.query(
+        "SELECT 1 FROM users WHERE id = $1 AND role = 'delivery' AND staff_active FOR SHARE", [staffId],
+      );
+      if (!staff.rowCount) throw new ApiError(422, 'Choose an active delivery staff account.', 'INVALID_STAFF');
+    }
+    await client.query('UPDATE orders SET delivery_staff_id = $2 WHERE id = $1', [orderId, staffId]);
+    return (await readOrders(client, null, orderId))[0];
+  });
+  res.json(order);
+});
 
 adminOrderRoutes.get('/', async (_req, res) => {
   res.json(await readOrders(database(), null));
